@@ -59,7 +59,7 @@ module Spotifice {
         idempotent Playlist get_playlist(string playlist_id) throws PlaylistError;
     };
 
-    interface MediaServer extends MusicLibrary, StreamManager, PlaylistManager {}; // version 0, 1
+    interface MediaServer extends MusicLibrary, StreamManager, PlaylistManager {};
 
     // new in version 1
     enum PlaybackState {
@@ -82,7 +82,7 @@ module Spotifice {
 
     interface ContentManager {
         idempotent void load_track(string track_id)
-            throws BadReference, PlayerError, StreamError, TrackError;
+            throws BadReference, IOError, PlayerError, StreamError, TrackError;
         idempotent TrackInfo get_current_track();
 
         // new in version 1
@@ -102,6 +102,5 @@ module Spotifice {
         idempotent void set_repeat(bool value);
     };
 
-
-    interface MediaRender extends PlaybackController, ContentManager, RenderConnectivity {};
+    interface MediaRender extends RenderConnectivity, ContentManager, PlaybackController {};
 };
