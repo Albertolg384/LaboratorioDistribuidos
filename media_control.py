@@ -53,7 +53,8 @@ def main(ic):
     render.stop()
     render.load_track(tracks[1].id)
     render.play()
-    sleep(3)
+
+    # track 1 continues playing...
 
 
 if __name__ == '__main__':
