@@ -10,11 +10,11 @@ portal2-ost.zip:
 test:
 	pytest -v test
 
-run-render:
-	./media_render.py render.config
-
 run-server:
 	./media_server.py server.config
+
+run-render:
+	./media_render.py render.config
 
 clean:
 	$(RM) -r spotifice*.py *.zip .pytest_cache __pycache__ test/__pycache__
