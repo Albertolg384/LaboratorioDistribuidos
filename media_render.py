@@ -43,6 +43,7 @@ class MediaRenderI(Spotifice.MediaRender):
         logger.info(f"Bound to MediaServer '{id2str(media_server.ice_getIdentity())}'")
 
     def unbind_media_server(self, current=None):
+        self.stop(current)
         self.server = None
         logger.info("Unbound MediaServer")
 
