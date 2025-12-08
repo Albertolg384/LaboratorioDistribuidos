@@ -5,7 +5,8 @@ from time import sleep
 
 import Ice
 
-Ice.loadSlice('-I{} spotifice_v0.ice'.format(Ice.getSliceDir()))
+# Usamos la version v1 del Slice
+Ice.loadSlice('-I{} spotifice_v1.ice'.format(Ice.getSliceDir()))
 import Spotifice  # type: ignore # noqa: E402
 
 
@@ -30,31 +31,79 @@ def main(ic):
     server = get_proxy(ic, 'MediaServer.Proxy', Spotifice.MediaServerPrx)
     render = get_proxy(ic, 'MediaRender.Proxy', Spotifice.MediaRenderPrx)
 
-    print("Fetching all tracks...")
+    # 1. Listar pistas
+    print("\nFetching all tracks...")
     tracks = server.get_all_tracks()
-    for t in tracks:
-        print(f"- {t.title}")
+    for i, t in enumerate(tracks):
+        print(f"{i}: {t.id}  ->  {t.title}")
 
     if not tracks:
         print("No tracks found.")
         return
 
-    print(f"Requesting info for track {tracks[0].id}")
-    print(f"Track title: {tracks[0].title}")
+    # Elijo la track de "want you gone" porque es una cancion que tiene letra y
+    # asi puedo ver bien el pause y stop.
+    track = tracks[38]
+    print(f"\nUsing track: {track.id}  ({track.title})")
 
+    # 2. Vincular render con el servidor
+    print("\nBinding MediaRender to MediaServer...")
     render.bind_media_server(server)
+
+    # Asegurarnos de que esta todo parado
+    print("Ensuring render is stopped...")
     render.stop()
 
-    print("Loading track into MediaRender...")
-    render.load_track(tracks[0].id)
-    render.play()
-    sleep(5)  # Let it play for 5 seconds
+    # 3. Cargar pista en el render
+    print(f"\nLoading track into MediaRender: {track.id}")
+    render.load_track(track.id)
 
+    # ---- DEMO PLAY / PAUSE / PLAY / STOP / PLAY ----
+
+    # PLAY 1: desde el inicio
+    print("\n[PLAY 1] Playing from the beginning...")
+    render.play()
+    sleep(12)
+
+    # PAUSE
+    print("\n[PAUSE] Pausing playback...")
+    try:
+        render.pause()
+    except Spotifice.PlayerError as e:
+        print(f"Error on pause(): {e.reason}")
+        return
+
+    print("Playback should now be paused. Waiting 3 seconds...")
+    sleep(3)
+
+    # PLAY 2: reanudar desde el punto actual
+    print("\n[PLAY 2] Resuming with play() after pause (should continue where it left off)...")
+    try:
+        render.play()
+    except Spotifice.PlayerError as e:
+        print(f"Error on play() after pause: {e.reason}")
+        return
+
+    sleep(10)
+
+    # STOP
+    print("\n[STOP] Stopping playback...")
     render.stop()
-    render.load_track(tracks[1].id)
-    render.play()
+    print("Playback stopped. Waiting 2 seconds...")
+    sleep(2)
 
-    # track 1 continues playing...
+    # PLAY 3: de nuevo desde el inicio
+    print("\n[PLAY 3] Playing again after stop() (should start from the beginning)...")
+    try:
+        render.play()
+    except Spotifice.PlayerError as e:
+        print(f"Error on play() after stop: {e.reason}")
+        return
+
+    sleep(5)
+
+    print("\n[FINAL STOP] Stopping playback and exiting demo...")
+    render.stop()
 
 
 if __name__ == '__main__':

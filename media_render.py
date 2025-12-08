@@ -132,6 +132,33 @@ class MediaRenderI(Spotifice.MediaRender):
                 self.play(current)
 
     def play(self, current=None):
+        """
+        - Si el reproductor esta PAUSADO: reanuda desde el punto actual.
+        - Si esta STOPPED y hay pista cargada: empieza desde el principio
+          (abre stream de nuevo).
+        - Si ya esta PLAYING -> PlayerError("Already playing").
+        """
+        assert current, "remote invocation required"
+
+        self.ensure_server_bound()
+
+        if not self.current_track:
+            raise Spotifice.TrackError(reason="No track loaded")
+
+        state = self.player.get_state()
+        logger.debug(f"play() called. Player state: {state}")
+
+        # Reanudar desde pausa
+        if state == "PAUSED":
+            self.player.resume()
+            logger.info("Resuming playback")
+            return
+
+        # Si ya esta en PLAYING, no tiene sentido volver a hacer play()
+        if state == "PLAYING":
+            raise Spotifice.PlayerError(reason="Already playing")
+
+        # Estado STOPPED: empezamos desde el principio de la pista actual
         def get_chunk_hook(chunk_size):
             try:
                 return self.server.get_audio_chunk(current.id, chunk_size)
@@ -140,19 +167,14 @@ class MediaRenderI(Spotifice.MediaRender):
             except Ice.Exception as e:
                 logger.critical(e)
 
-        assert current, "remote invocation required"
-
         self.ensure_player_stopped()
-        self.ensure_server_bound()
-
-        if not self.current_track:
-            raise Spotifice.TrackError(reason="No track loaded")
 
         try:
+            # Abro un nuevo stream desde el principio de la pista actual
             self.server.open_stream(self.current_track.id, current.id)
         except Spotifice.BadIdentity as e:
             logger.error(f"Error starting stream: {e.reason}")
-            raise Spotifice.StreamError(reason="Strean setup failed")
+            raise Spotifice.StreamError(reason="Stream setup failed")
 
         self.player.configure(get_chunk_hook)
         if not self.player.confirm_play_starts():
@@ -166,6 +188,23 @@ class MediaRenderI(Spotifice.MediaRender):
             raise Spotifice.PlayerError(reason="Failed to confirm stop")
 
         logger.info("Stopped")
+    
+    def pause(self, current=None):
+        """
+        Suspende temporalmente la reproduccion.
+        Al llamar a play() despues de pause(), se reanuda desde el punto actual.
+        stop() puede detener la reproduccion aunque esté pausada.
+        """
+        state = self.player.get_state()
+        logger.debug(f"pause() called. Player state: {state}")
+
+        if state != "PLAYING":
+            # No se puede pausar si no estamos reproduciendo
+            raise Spotifice.PlayerError(reason="Cannot pause when not playing")
+
+        self.player.pause()
+        logger.info("Paused")
+
 
 
 def main(ic, player):

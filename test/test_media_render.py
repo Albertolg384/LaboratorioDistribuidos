@@ -73,3 +73,67 @@ class PlaybackTests(TestRender):
             self.sut.play()
 
         self.assertEqual(cm.exception.reason, "Already playing")
+    
+    def test_pause_when_not_playing_raises(self):
+        """
+        No se puede pausar si no se esta reproduciendo.
+        Debe lanzar PlayerError("Cannot pause when not playing").
+        """
+        # Sin servidor, sin pista, sin reproduccion
+        with self.assertRaises(Spotifice.PlayerError) as cm:
+            self.sut.pause()
+
+        self.assertEqual(cm.exception.reason, "Cannot pause when not playing")
+
+        # Incluso con servidor y pista cargada, pero sin play() previo
+        tracks = self.server.get_all_tracks()
+        self.sut.bind_media_server(self.server)
+        self.sut.load_track(tracks[0].id)
+
+        with self.assertRaises(Spotifice.PlayerError) as cm2:
+            self.sut.pause()
+
+        self.assertEqual(cm2.exception.reason, "Cannot pause when not playing")
+
+    def test_pause_and_resume_with_play(self):
+        """
+        Si se hace play(), luego pause() y luego play() de nuevo,
+        no debe lanzarse excepcion, y la segunda llamada a play()
+        debe interpretarse como reanudar desde pausa.
+        """
+        tracks = self.server.get_all_tracks()
+        self.sut.bind_media_server(self.server)
+        self.sut.load_track(tracks[0].id)
+
+        # Empezamos a reproducir
+        self.sut.play()
+
+        # Pausamos
+        self.sut.pause()
+
+        # Reanudo con play()
+        # Si la implementacion no soporta reanudar, esto fallaria
+        self.sut.play()  # no debe lanzar excepcion
+
+    def test_stop_while_paused_then_play_restarts(self):
+        """
+        Si se hace play(), pause(), stop(), entonces la siguiente
+        llamada a play() debe empezar de nuevo la pista (sin error).
+        No comprouebo posicion exacta, solo que las operaciones
+        se permiten sin excepciones.
+        """
+        tracks = self.server.get_all_tracks()
+        self.sut.bind_media_server(self.server)
+        self.sut.load_track(tracks[0].id)
+
+        # Reproducir
+        self.sut.play()
+
+        # Pausar
+        self.sut.pause()
+
+        # stop() debe ser capaz de detener aunque este pausado
+        self.sut.stop()
+
+        # Y ahora play() debe empezar desde el principio sin error
+        self.sut.play()
