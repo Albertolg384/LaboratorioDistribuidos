@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 
+import json
 import logging
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import Ice
 from Ice import identityToString as id2str
 
-Ice.loadSlice('-I{} spotifice_v0.ice'.format(Ice.getSliceDir()))
+Ice.loadSlice('-I{} spotifice_v1.ice'.format(Ice.getSliceDir()))
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -37,13 +39,19 @@ class StreamedFile:
     def __repr__(self):
         return f"<StreamState '{self.track.id}'>"
 
-
 class MediaServerI(Spotifice.MediaServer):
-    def __init__(self, media_dir):
+    def __init__(self, media_dir, playlist_dir):
         self.media_dir = Path(media_dir)
-        self.tracks = {}
-        self.active_streams = {}  # media_render_id -> StreamedFile
+        self.playlist_dir = Path(playlist_dir)
+
+        self.tracks: dict[str, Spotifice.TrackInfo] = {}
+        self.active_streams: dict[str, StreamedFile] = {}   # media_render_id -> StreamedFile
+        
+        # playlists
+        self.playlists: dict[str, Spotifice.Playlist] = {}
+
         self.load_media()
+        self.load_playlists()
 
     def ensure_track_exists(self, track_id):
         if track_id not in self.tracks:
@@ -64,6 +72,65 @@ class MediaServerI(Spotifice.MediaServer):
             id=filepath.name,
             title=filepath.stem,
             filename=filepath.name)
+    
+    # Carga de playlists
+
+    def load_playlists(self):
+        if not self.playlist_dir.exists():
+            logger.warning(f"Playlist directory does not exist: {self.playlist_dir}")
+            return
+
+        count = 0
+        for filepath in sorted(self.playlist_dir.iterdir()):
+            if not filepath.is_file() or not filepath.suffix.lower().endswith("playlist"):
+                continue
+
+            try:
+                with filepath.open("r", encoding="utf-8") as f:
+                    data = json.load(f)
+
+                playlist_id = data["id"]
+                name = data.get("name", "")
+                description = data.get("description", "")
+                owner = data.get("owner", "")
+                created_at_str = data.get("created_at", "").strip()
+                track_ids = data.get("track_ids", [])
+
+                # Parseo fecha "dd-mm-aaaa" a timestamp.
+                created_at = 0
+                if created_at_str:
+                    try:
+                        dt = datetime.strptime(created_at_str, "%d-%m-%Y")
+                        created_at = int(dt.timestamp())
+                    except ValueError:
+                        logger.warning(
+                            f"Invalid created_at format '{created_at_str}' "
+                            f"in playlist '{playlist_id}', using 0"
+                        )
+
+                # Advierto a traves de logs si alguna pista no existe en el MediaServer.
+                for tid in track_ids:
+                    if tid not in self.tracks:
+                        logger.warning(
+                            f"Playlist '{playlist_id}' references unknown track '{tid}'"
+                        )
+
+                playlist = Spotifice.Playlist(
+                    id=playlist_id,
+                    name=name,
+                    description=description,
+                    owner=owner,
+                    created_at=created_at,
+                    track_ids=list(track_ids),
+                )
+
+                self.playlists[playlist_id] = playlist
+                count += 1
+
+            except Exception as e:
+                logger.error(f"Error loading playlist from '{filepath}': {e}")
+
+        logger.info(f"Load playlists: {count} playlists")
 
     # ---- MusicLibrary ----
     def get_all_tracks(self, current=None):
@@ -110,13 +177,28 @@ class MediaServerI(Spotifice.MediaServer):
         except Exception as e:
             raise Spotifice.IOError(
                 streamed_file.track.filename, f"Error reading file: {e}")
+    
+    # PlaylistManager
+    def get_all_playlists(self, current=None):
+        # idempotente: devuelvo todas las playlists conocidas
+        return list(self.playlists.values())
 
+    def get_playlist(self, playlist_id, current=None):
+        try:
+            return self.playlists[playlist_id]
+        except KeyError:
+            raise Spotifice.PlaylistError(
+                playlist_id, "Playlist not found"
+            )
 
 def main(ic):
     properties = ic.getProperties()
     media_dir = properties.getPropertyWithDefault(
         'MediaServer.Content', 'media')
-    servant = MediaServerI(Path(media_dir))
+    playlist_dir = properties.getPropertyWithDefault('MediaServer.Playlists', 'playlists')
+
+    servant = MediaServerI(Path(media_dir), Path(playlist_dir))
+    
 
     adapter = ic.createObjectAdapter("MediaServerAdapter")
     proxy = adapter.add(servant, ic.stringToIdentity("mediaServer1"))

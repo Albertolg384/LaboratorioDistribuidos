@@ -11,7 +11,9 @@ class TestServer(IceTestCase):
     def setUp(self):
         server_props = {
             'MediaServerAdapter.Endpoints': f'tcp -p {self.server_port}',
-            'MediaServer.Content': 'test/media'
+            'MediaServer.Content': 'test/media',
+
+            'MediaServer.Playlists': 'playlists'
         }
         server_endpoint = f'mediaServer1:default -p {self.server_port} -t 500'
         self.create_server(main, server_props)
