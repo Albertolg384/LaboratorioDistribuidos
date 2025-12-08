@@ -9,7 +9,7 @@ from Ice import identityToString as id2str
 
 from gst_player import GstPlayer
 
-Ice.loadSlice('-I{} spotifice_v0.ice'.format(Ice.getSliceDir()))
+Ice.loadSlice('-I{} spotifice_v1.ice'.format(Ice.getSliceDir()))
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -20,7 +20,11 @@ class MediaRenderI(Spotifice.MediaRender):
     def __init__(self, player):
         self.player = player
         self.server: Spotifice.MediaServerPrx = None
-        self.current_track = None
+        self.current_track: Spotifice.TrackInfo | None = None
+
+        # Estado de la playlist en el render
+        self.current_playlist: Spotifice.Playlist | None = None
+        self.playlist_index: int = 0  # indice para ver el track de una playlist
 
     def ensure_player_stopped(self):
         if self.player.is_playing():
@@ -56,6 +60,10 @@ class MediaRenderI(Spotifice.MediaRender):
             with self.keep_playing_state(current):
                 self.current_track = self.server.get_track_info(track_id)
 
+                # Si se carga una pista "manualmente", olvido la playlist activa
+                self.current_playlist = None
+                self.playlist_index = 0
+
             logger.info(f"Current track set to: {self.current_track.title}")
 
         except Spotifice.TrackError as e:
@@ -64,6 +72,51 @@ class MediaRenderI(Spotifice.MediaRender):
 
     def get_current_track(self, current=None):
         return self.current_track
+
+    def load_playlist(self, playlist_id, current=None):
+        """
+        Carga una playlist desde el MediaServer y establece como pista actual
+        la primera track de la lista (playlist) que sea. Si el reproductor estaba
+        reproduciendo algo, se detiene temporalmente y se reanuda con la nueva
+        pista (keep_playing_state).
+        """
+        self.ensure_server_bound()
+
+        try:
+            with self.keep_playing_state(current):
+                # Obtengo playlist del servidor
+                playlist = self.server.get_playlist(playlist_id)
+
+                if not playlist.track_ids:
+                    raise Spotifice.PlaylistError(
+                        playlist_id, "Playlist has no tracks"
+                    )
+
+                # Guardo esa playlist y posiciono el indice con el primer tema o track
+                # de la playlist
+                self.current_playlist = playlist
+                self.playlist_index = 0
+
+                first_track_id = playlist.track_ids[0]
+
+                # Cargo la informacion de la primera pista
+                self.current_track = self.server.get_track_info(first_track_id)
+
+            logger.info(
+                "Loaded playlist '%s' with %d tracks. Current track: '%s'",
+                playlist.id,
+                len(playlist.track_ids),
+                self.current_track.title if self.current_track else "<none>",
+            )
+
+        except Spotifice.PlaylistError as e:
+            logger.error(f"Error loading playlist '{playlist_id}': {e.reason}")
+            raise
+        except Spotifice.TrackError as e:
+            logger.error(
+                f"Error loading first track of playlist '{playlist_id}': {e.reason}"
+            )
+            raise
 
     # --- PlaybackController ---
 
