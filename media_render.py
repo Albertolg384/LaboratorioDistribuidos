@@ -29,6 +29,10 @@ class MediaRenderI(Spotifice.MediaRender):
         # Modo repeat
         self.repeat: bool = False
 
+        # Historico de pistas reproducidas (ids), para previous()
+        # Contiene el "camino" de pistas anteriores, sin incluir la actual
+        self.history: list[str] = []
+
     def ensure_player_stopped(self):
         if self.player.is_playing():
             raise Spotifice.PlayerError(reason="Already playing")
@@ -59,11 +63,23 @@ class MediaRenderI(Spotifice.MediaRender):
             raise Spotifice.BadReference(reason=f"MediaServer not reachable: {e}")
 
         self.server = media_server
+
+        # Cambiar de MediaServer implica reiniciar historico y estado de playlist
+        self.history.clear()
+        self.current_playlist = None
+        self.playlist_index = 0
+
         logger.info(f"Bound to MediaServer '{id2str(media_server.ice_getIdentity())}'")
 
     def unbind_media_server(self, current=None):
         self.stop(current)
         self.server = None
+
+        self.history.clear()
+        self.current_playlist = None
+        self.playlist_index = 0
+        self.current_track = None
+
         logger.info("Unbound MediaServer")
 
     # --- ContentManager ---
@@ -71,8 +87,15 @@ class MediaRenderI(Spotifice.MediaRender):
     def load_track(self, track_id, current=None):
         self.ensure_server_bound()
 
+        # Guardo la pista actual (si existe) para el historico
+        old_track_id = self.current_track.id if self.current_track is not None else None
         try:
             with self.keep_playing_state(current):
+
+                # Aniado pista anterior al historico, si existe
+                if old_track_id is not None:
+                    self.history.append(old_track_id)
+
                 self.current_track = self.server.get_track_info(track_id)
 
                 # Si se carga una pista "manualmente", olvido la playlist activa
@@ -99,6 +122,10 @@ class MediaRenderI(Spotifice.MediaRender):
 
         try:
             with self.keep_playing_state(current):
+
+                # Al cargar una playlist, se reinicia el histórico
+                self.history.clear()
+
                 # Obtengo playlist del servidor
                 playlist = self.server.get_playlist(playlist_id)
 
@@ -252,6 +279,95 @@ class MediaRenderI(Spotifice.MediaRender):
         """
         self.repeat = bool(value)
         logger.info("Repeat mode set to %s", self.repeat)
+
+    def next(self, current=None):
+        """
+        Si hay una playlist cargada, avanza a la siguiente pista.
+        - Si esta al final de la playlist:
+            - Si repeat=False: no hace nada.
+            - Si repeat=True: vuelve a la primera pista.
+        - Si no hay playlist cargada, no hace nada.
+        """
+        # Sin playlist: no hago nada
+        if not self.current_playlist or not self.current_playlist.track_ids:
+            logger.debug("next() called with no active playlist; doing nothing")
+            return
+
+        self.ensure_server_bound()
+
+        total = len(self.current_playlist.track_ids)
+        idx = self.playlist_index
+
+        # Ver el siguiente indice
+        if idx < total - 1:
+            new_index = idx + 1
+        elif self.repeat:
+            new_index = 0
+        else:
+            # Final de playlist y sin repeat: no hacer nada
+            logger.debug(
+                "next() at end of playlist with repeat=False; doing nothing"
+            )
+            return
+
+        new_track_id = self.current_playlist.track_ids[new_index]
+        old_track_id = self.current_track.id if self.current_track is not None else None
+
+        # Cambio de pista conservando el estado de reproduccion
+        with self.keep_playing_state(current):
+            # Guardo la pista actual en ese historico.
+            if old_track_id is not None:
+                self.history.append(old_track_id)
+
+            # Cargao los datos de la nueva pista
+            self.current_track = self.server.get_track_info(new_track_id)
+            self.playlist_index = new_index
+
+        logger.info(
+            "next() -> playlist='%s', index=%d/%d, track='%s'",
+            self.current_playlist.id,
+            self.playlist_index,
+            total,
+            self.current_track.title if self.current_track else "<none>",
+        )
+
+    def previous(self, current=None):
+        """
+        Cambia a la pista anteriormente reproducida (segun el histórico),
+        independientemente de la configuracion del reproductor.
+
+        - Si no hay pista anterior en el historico, no hace nada.
+        - El historico se reinicia al cambiar de MediaServer o al cargar
+          una playlist nueva (load_playlist).
+        """
+        # Si no hay historico, no hay pista anterior
+        if not self.history:
+            logger.debug("previous() called with empty history; doing nothing")
+            return
+
+        self.ensure_server_bound()
+
+        # Obtengo la pista anterior del historico
+        prev_track_id = self.history.pop()
+
+        with self.keep_playing_state(current):
+            # Cargo los mdatos de la pista anterior
+            self.current_track = self.server.get_track_info(prev_track_id)
+
+            # Si la pista pertenece a la playlist actual, actualizao el indice
+            if (
+                self.current_playlist is not None
+                and prev_track_id in self.current_playlist.track_ids
+            ):
+                self.playlist_index = self.current_playlist.track_ids.index(
+                    prev_track_id
+                )
+
+        logger.info(
+            "previous() -> track_id='%s', title='%s'",
+            prev_track_id,
+            self.current_track.title if self.current_track else "<none>",
+        )
 
 def main(ic, player):
     servant = MediaRenderI(player)
