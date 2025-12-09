@@ -137,3 +137,25 @@ class PlaybackTests(TestRender):
 
         # Y ahora play() debe empezar desde el principio sin error
         self.sut.play()
+
+    def test_repeat_is_disabled_by_default(self):
+        """
+        Por defecto, el modo repeat debe estar desactivado (False).
+        """
+        status = self.sut.get_status()
+        self.assertFalse(status.repeat)
+
+    def test_set_repeat_true_and_false(self):
+        """
+        set_repeat(True) activa la repeticion y set_repeat(False) la desactiva.
+        get_status().repeat debe reflejarlo.
+        """
+        # Activar repeat
+        self.sut.set_repeat(True)
+        status = self.sut.get_status()
+        self.assertTrue(status.repeat)
+
+        # Desactivar repeat
+        self.sut.set_repeat(False)
+        status = self.sut.get_status()
+        self.assertFalse(status.repeat)

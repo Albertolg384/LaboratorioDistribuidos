@@ -26,6 +26,9 @@ class MediaRenderI(Spotifice.MediaRender):
         self.current_playlist: Spotifice.Playlist | None = None
         self.playlist_index: int = 0  # indice para ver el track de una playlist
 
+        # Modo repeat
+        self.repeat: bool = False
+
     def ensure_player_stopped(self):
         if self.player.is_playing():
             raise Spotifice.PlayerError(reason="Already playing")
@@ -33,6 +36,18 @@ class MediaRenderI(Spotifice.MediaRender):
     def ensure_server_bound(self):
         if not self.server:
             raise Spotifice.BadReference(reason="No MediaServer bound")
+    
+    def get_playback_state_enum(self) -> Spotifice.PlaybackState:
+        """
+        Traduce el estado del GstPlayer (string) al enum PlaybackState del Slice.
+        """
+        state_str = self.player.get_state()  # 'STOP', 'PLAYING', 'PAUSED'
+        if state_str == "PLAYING":
+            return Spotifice.PlaybackState.PLAYING
+        if state_str == "PAUSED":
+            return Spotifice.PlaybackState.PAUSED
+        # Cualquier otro estado lo consideramos STOPPED
+        return Spotifice.PlaybackState.STOPPED
 
     # --- RenderConnectivity ---
 
@@ -204,8 +219,39 @@ class MediaRenderI(Spotifice.MediaRender):
 
         self.player.pause()
         logger.info("Paused")
+    
+    def get_status(self, current=None):
+        """
+        Devuelve un objeto PlaybackStatus con:
+          - state: STOPPED / PLAYING / PAUSED
+          - current_track_id: id de la pista actual (o "" si no hay)
+          - repeat: valor de self.repeat
+        """
+        playback_state = self.get_playback_state_enum()
+        track_id = self.current_track.id if self.current_track is not None else ""
 
+        status = Spotifice.PlaybackStatus(
+            state=playback_state,
+            current_track_id=track_id,
+            repeat=self.repeat,
+        )
+        logger.debug(
+            "get_status -> state=%s, track_id='%s', repeat=%s",
+            playback_state,
+            track_id,
+            self.repeat,
+        )
+        return status
+    
+    def set_repeat(self, value, current=None):
+        """
+        Activa/desactiva el modo de repeticion.
 
+        - Afecta tanto a una pista individual como a una playlist.
+        - Por defecto, self.repeat es False (sin repeticion).
+        """
+        self.repeat = bool(value)
+        logger.info("Repeat mode set to %s", self.repeat)
 
 def main(ic, player):
     servant = MediaRenderI(player)
