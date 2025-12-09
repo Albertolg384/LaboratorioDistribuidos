@@ -326,7 +326,7 @@ class MediaRenderI(Spotifice.MediaRender):
         logger.info(
             "next() -> playlist='%s', index=%d/%d, track='%s'",
             self.current_playlist.id,
-            self.playlist_index,
+            self.playlist_index +1,
             total,
             self.current_track.title if self.current_track else "<none>",
         )
