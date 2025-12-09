@@ -119,37 +119,40 @@ class MediaRenderI(Spotifice.MediaRender):
         pista (keep_playing_state).
         """
         self.ensure_server_bound()
+        
+        # Siempro dejao el reproductor parado al terminar
+        # (tanto si estaba PLAYING como PAUSED)
+        if self.player.is_playing():
+            self.stop(current)
 
         try:
-            with self.keep_playing_state(current):
+            # Al cargar una playlist, se reinicia el histórico
+            self.history.clear()
 
-                # Al cargar una playlist, se reinicia el histórico
-                self.history.clear()
+            # Obtengo playlist del servidor
+            playlist = self.server.get_playlist(playlist_id)
 
-                # Obtengo playlist del servidor
-                playlist = self.server.get_playlist(playlist_id)
+            if not playlist.track_ids:
+                raise Spotifice.PlaylistError(
+                    playlist_id, "Playlist has no tracks"
+                )
 
-                if not playlist.track_ids:
-                    raise Spotifice.PlaylistError(
-                        playlist_id, "Playlist has no tracks"
-                    )
+            # Guardo esa playlist y posiciono el indice con el primer tema o track
+            # de la playlist
+            self.current_playlist = playlist
+            self.playlist_index = 0
 
-                # Guardo esa playlist y posiciono el indice con el primer tema o track
-                # de la playlist
-                self.current_playlist = playlist
-                self.playlist_index = 0
+            first_track_id = playlist.track_ids[0]
 
-                first_track_id = playlist.track_ids[0]
-
-                # Cargo la informacion de la primera pista
-                self.current_track = self.server.get_track_info(first_track_id)
+            # Cargo la informacion de la primera pista
+            self.current_track = self.server.get_track_info(first_track_id)
 
             logger.info(
                 "Loaded playlist '%s' with %d tracks. Current track: '%s'",
                 playlist.id,
                 len(playlist.track_ids),
                 self.current_track.title if self.current_track else "<none>",
-            )
+            ) 
 
         except Spotifice.PlaylistError as e:
             logger.error(f"Error loading playlist '{playlist_id}': {e.reason}")

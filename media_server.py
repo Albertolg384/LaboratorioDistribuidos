@@ -109,11 +109,19 @@ class MediaServerI(Spotifice.MediaServer):
                         )
 
                 # Advierto a traves de logs si alguna pista no existe en el MediaServer.
+                # Construyo una lista de tracks validos
+                valid_track_ids = []
                 for tid in track_ids:
-                    if tid not in self.tracks:
+                    if tid in self.tracks:
+                        valid_track_ids.append(tid)
+                    else:
                         logger.warning(
                             f"Playlist '{playlist_id}' references unknown track '{tid}'"
                         )
+                if not valid_track_ids:
+                    logger.warning(
+                        "Playlist '%s' has no valid tracks after filtering", playlist_id
+                    )
 
                 playlist = Spotifice.Playlist(
                     id=playlist_id,
@@ -121,7 +129,7 @@ class MediaServerI(Spotifice.MediaServer):
                     description=description,
                     owner=owner,
                     created_at=created_at,
-                    track_ids=list(track_ids),
+                    track_ids=valid_track_ids,
                 )
 
                 self.playlists[playlist_id] = playlist
