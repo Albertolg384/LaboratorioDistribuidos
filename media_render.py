@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import threading
 import logging
 import sys
 from contextlib import contextmanager
@@ -32,6 +33,12 @@ class MediaRenderI(Spotifice.MediaRender):
         # Historico de pistas reproducidas (ids), para previous()
         # Contiene el "camino" de pistas anteriores, sin incluir la actual
         self.history: list[str] = []
+
+        # Identidad del render (para poder hacer open_stream / get_audio_chunk automaticos)
+        self.render_id: Ice.Identity | None = None
+
+        # Lock para proteger cambios de estado desde el hook de pista agotada
+        self.state_lock = threading.Lock()
 
     def ensure_player_stopped(self):
         if self.player.is_playing():
@@ -190,6 +197,9 @@ class MediaRenderI(Spotifice.MediaRender):
         if not self.current_track:
             raise Spotifice.TrackError(reason="No track loaded")
 
+        # Guardo la identidad del render para poder ese "play automatico".
+        self.render_id = current.id
+
         state = self.player.get_state()
         logger.debug(f"play() called. Player state: {state}")
 
@@ -204,9 +214,10 @@ class MediaRenderI(Spotifice.MediaRender):
             raise Spotifice.PlayerError(reason="Already playing")
 
         # Estado STOPPED: empezamos desde el principio de la pista actual
+        r_id = self.render_id
         def get_chunk_hook(chunk_size):
             try:
-                return self.server.get_audio_chunk(current.id, chunk_size)
+                return self.server.get_audio_chunk(r_id, chunk_size)
             except Spotifice.IOError as e:
                 logger.error(e)
             except Ice.Exception as e:
@@ -216,14 +227,173 @@ class MediaRenderI(Spotifice.MediaRender):
 
         try:
             # Abro un nuevo stream desde el principio de la pista actual
-            self.server.open_stream(self.current_track.id, current.id)
+            self.server.open_stream(self.current_track.id, r_id)
         except Spotifice.BadIdentity as e:
             logger.error(f"Error starting stream: {e.reason}")
             raise Spotifice.StreamError(reason="Stream setup failed")
 
-        self.player.configure(get_chunk_hook)
+        # Configuro el player cuando tenga la pista exhausted
+        self.player.configure(get_chunk_hook, track_exhausted_hook=self.on_track_exhausted)
         if not self.player.confirm_play_starts():
             raise Spotifice.PlayerError(reason="Failed to confirm playback")
+
+    def on_track_exhausted(self):
+        """
+        Hook para cuando se "agota" la pista actual.
+        Implementa la logica de repeat:
+        - Sin playlist:
+            - repeat=False: se para.
+            - repeat=True: se reproduce de nuevo la misma pista.
+        - Con playlist:
+            - repeat=False:
+                - si no es la ultima: siguiente pista.
+                - si es la ultima: se para.
+            - repeat=True:
+                - si no es la ultima: siguiente pista.
+                - si es la ultima: volver a la primera pista.
+        """
+        try:
+            with self.state_lock:
+                logger.info("Track exhausted hook called")
+
+                if not self.current_track:
+                    logger.info("No current track on exhausted situation; nothing to do")
+                    return
+
+                # Playlist cargada
+                if self.current_playlist and self.current_playlist.track_ids:
+                    playlist = self.current_playlist
+                    total = len(playlist.track_ids)
+                    idx = self.playlist_index
+                    last_index = total - 1
+                    old_track_id = self.current_track.id
+
+                    if not self.repeat:
+                        # repeat=False
+                        if idx < last_index:
+                            # No es la ultima: siguiente pista
+                            new_index = idx + 1
+                        else:
+                            # Ultima pista y repeat=False: se para la playlist
+                            logger.info(
+                                "Playlist finished (repeat=False). Stopping playback."
+                            )
+                            return
+                    else:
+                        # repeat=True
+                        if idx < last_index:
+                            new_index = idx + 1
+                        else:
+                            logger.info("Going back to the first track of the playlist")
+                            # Ultima pista: volver al principio de la playlist
+                            new_index = 0
+
+                    new_track_id = playlist.track_ids[new_index]
+
+                    # Actualizo historico (para el previous)
+                    if old_track_id is not None:
+                        self.history.append(old_track_id)
+
+                    # Actualizo pista y posicion de la playlist
+                    try:
+                        self.current_track = self.server.get_track_info(new_track_id)
+                    except Spotifice.TrackError as e:
+                        logger.error(
+                            "Auto playback: failed to load next track '%s': %s",
+                            new_track_id,
+                            e.reason,
+                        )
+                        return
+
+                    self.playlist_index = new_index
+
+                    logger.info(
+                        "Auto playlist advance: playlist='%s', index=%d/%d, track='%s'",
+                        playlist.id,
+                        self.playlist_index + 1,
+                        total,
+                        self.current_track.title if self.current_track else "<none>",
+                    )
+                # Sin playlist (pista individual)
+                else:
+                    if not self.repeat:
+                        logger.info(
+                            "Single track finished (repeat=False). Stopping playback."
+                        )
+                        return
+                    else:
+                        logger.info(
+                            "Single track finished (repeat=True). Repeating track '%s'.",
+                            self.current_track.id,
+                        )
+
+            # Fuera del lock, inicio la reproduccion de la nueva pista (actualizacion de pista actual)
+            # Puede ser la misma pista, la siguiente pista o la primera pista.
+            self.start_playback_for_current_track()
+
+        except Exception as e:
+            logger.exception("Exception in track exhausted hook: %s", e)
+        
+    def start_playback_for_current_track(self):
+        """
+        Inicia la reproduccion de la pista actual usando self.render_id y
+        self.current_track.
+        """
+        with self.state_lock:
+            if not self.server or not self.current_track or not self.render_id:
+                logger.warning(
+                    "Auto-playback aborted: no found server or current_track or render_id"
+                )
+                return
+
+            r_id = self.render_id
+            track_id = self.current_track.id
+
+            def get_chunk_hook(chunk_size):
+                try:
+                    return self.server.get_audio_chunk(r_id, chunk_size)
+                except Spotifice.IOError as e:
+                    logger.error(e)
+                except Ice.Exception as e:
+                    logger.critical(e)
+
+            # Aseguro que el player este parado antes de reconfigurar
+            # la reproduccion de audio (el abrir ese streaming de audio)
+            self.player.stop()
+
+            try:
+                self.server.open_stream(track_id, r_id)
+            except Spotifice.BadIdentity as e:
+                logger.error(
+                    "Auto playback: error starting stream for '%s': %s",
+                    track_id,
+                    e.reason,
+                )
+                return
+            except Spotifice.TrackError as e:
+                logger.error(
+                    "Auto playback: track error for '%s': %s",
+                    track_id,
+                    e.reason,
+                )
+                return
+            except Spotifice.IOError as e:
+                logger.error(
+                    "Auto playback: IO error for '%s': %s",
+                    track_id,
+                    e.reason,
+                )
+                return
+
+            self.player.configure(
+                get_chunk_hook,
+                self.on_track_exhausted,
+            )
+
+            if not self.player.confirm_play_starts():
+                logger.error("Auto playback: failed to confirm playback start")
+            else:
+                logger.info("Auto playback started for track '%s'", track_id)
 
     def stop(self, current=None):
         if self.server and current:
