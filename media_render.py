@@ -322,7 +322,7 @@ class MediaRenderI(Spotifice.MediaRender):
             if old_track_id is not None:
                 self.history.append(old_track_id)
 
-            # Cargao los datos de la nueva pista
+            # Cargo los datos de la nueva pista
             self.current_track = self.server.get_track_info(new_track_id)
             self.playlist_index = new_index
 
