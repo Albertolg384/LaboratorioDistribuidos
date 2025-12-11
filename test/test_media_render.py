@@ -1,3 +1,4 @@
+from time import sleep
 from gst_player import GstPlayer
 from media_render import Spotifice
 from media_render import main as render_main
@@ -396,3 +397,216 @@ class PlaybackTests(TestRender):
             current.id,
             "El histórico debería haberse reiniciado tras load_playlist()"
         )
+
+    def test_pause_without_track(self):
+        """
+        Si no hay nada reproduciendose (ni pista cargada en play),
+        pause() debe lanzar PlayerError("Cannot pause when not playing").
+        """
+        # Estado inicial: sin servidor vinculado, sin pista, STOPPED
+        status = self.sut.get_status()
+        self.assertEqual(status.state, Spotifice.PlaybackState.STOPPED)
+        self.assertEqual(status.current_track_id, "")
+        self.assertFalse(status.repeat)
+
+        # Llamo a pause() en este estado debe fallar
+        with self.assertRaises(Spotifice.PlayerError) as cm:
+            self.sut.pause()
+
+        self.assertEqual(cm.exception.reason, "Cannot pause when not playing")
+
+        # El estado debe seguir siendo STOPPED
+        status_after = self.sut.get_status()
+        self.assertEqual(status_after.state, Spotifice.PlaybackState.STOPPED)
+        self.assertEqual(status_after.current_track_id, "")
+    
+    def test_get_playlist(self):
+        """
+        Compruebo que el MediaServer devuelve correctamente una playlist
+        existente mediante get_playlist().
+        """
+        # Obtengo todas las playlists disponibles
+        playlists = self.server.get_all_playlists()
+        self.assertGreater(len(playlists), 0, "No hay playlists disponibles")
+
+        pl = playlists[0]
+
+        # Recupero esa playlist por su id
+        fetched_playlist = self.server.get_playlist(pl.id)
+
+        # Deben coincidir los campos básicos
+        self.assertEqual(fetched_playlist.id, pl.id)
+        self.assertEqual(fetched_playlist.name, pl.name)
+        self.assertEqual(fetched_playlist.owner, pl.owner)
+        self.assertEqual(fetched_playlist.description, pl.description)
+        self.assertEqual(fetched_playlist.created_at, pl.created_at)
+        self.assertEqual(fetched_playlist.track_ids, pl.track_ids)
+
+        # Debe tener alguna pista (despues de filtrar tracks invalidos)
+        self.assertGreater(len(fetched_playlist.track_ids), 0)
+
+    def test_load_playlist_dont_play(self):
+        """
+        Cargar una playlist con load_playlist() debe:
+        - Establecer la primera pista de la playlist como pista actual.
+        - NO iniciar la reproduccion (estado STOPPED).
+        """
+        playlists = self.server.get_all_playlists()
+        self.assertGreater(len(playlists), 0, "No hay playlists disponibles")
+
+        pl = playlists[0]
+        self.assertGreater(len(pl.track_ids), 0, "La playlist no tiene pistas")
+
+        # Vinculo el render al servidor
+        self.sut.bind_media_server(self.server)
+
+        # Aseguro estado inicial de parado
+        status_before = self.sut.get_status()
+        self.assertEqual(status_before.state, Spotifice.PlaybackState.STOPPED)
+
+        # Cargo la playlist
+        self.sut.load_playlist(pl.id)
+
+        # La pista actual debe ser la primera de la playlist
+        current = self.sut.get_current_track()
+        self.assertIsNotNone(current)
+        self.assertEqual(current.id, pl.track_ids[0])
+
+        # Y el estado debe seguir siendo STOPPED (no reproduce automaticamente)
+        status_after = self.sut.get_status()
+        self.assertEqual(status_after.state, Spotifice.PlaybackState.STOPPED)
+
+    def test_load_track_cancels_playlist(self):
+        """
+        Cargo una pista individual mediante load_track() para cancelar
+        la playlist cargada: despues de eso, next() ya no debe avanzar por la playlist.
+        """
+        playlists = self.server.get_all_playlists()
+        self.assertGreater(len(playlists), 0, "No hay playlists disponibles")
+
+        pl = playlists[0]
+        self.assertGreater(len(pl.track_ids), 0, "La playlist no tiene pistas")
+
+        self.sut.bind_media_server(self.server)
+
+        # Cargo la playlist
+        self.sut.load_playlist(pl.id)
+        current = self.sut.get_current_track()
+        self.assertIsNotNone(current)
+        self.assertEqual(current.id, pl.track_ids[0])
+
+        # Elegir una pista cualquiera de la libreria
+        tracks = self.server.get_all_tracks()
+        self.assertGreater(len(tracks), 0)
+        track_to_load = tracks[38]
+
+        # Cargo esa pista con load_track(): esto debe cancelar la playlist
+        self.sut.load_track(track_to_load.id)
+        current_after_load_track = self.sut.get_current_track()
+        self.assertIsNotNone(current_after_load_track)
+        self.assertEqual(current_after_load_track.id, track_to_load.id)
+
+        # Llamo a next(): como ya no hay playlist activa, no debe cambiar de pista
+        self.sut.next()
+        current_after_next = self.sut.get_current_track()
+        self.assertEqual(
+            current_after_next.id,
+            track_to_load.id,
+            "Después de load_track(), next() no debería avanzar por la antigua playlist",
+        )
+
+    def test_next_dont_play_if_stopped(self):
+        """
+        Si el reproductor esta parado y se llama a next() con una playlist cargada,
+        debe cambiar la pista actual pero mantenerse en estado STOPPED (no empezar a reproducir).
+        """
+        playlists = self.server.get_all_playlists()
+        self.assertGreater(len(playlists), 0, "No hay playlists disponibles")
+
+        pl = playlists[0]
+        if len(pl.track_ids) < 2:
+            self.skipTest("La playlist tiene menos de 2 pistas")
+
+        self.sut.bind_media_server(self.server)
+
+        # Estado inicial: STOPPED
+        status_before = self.sut.get_status()
+        self.assertEqual(status_before.state, Spotifice.PlaybackState.STOPPED)
+
+        # Cargo playlist (no reproduce)
+        self.sut.load_playlist(pl.id)
+        current = self.sut.get_current_track()
+        self.assertIsNotNone(current)
+        self.assertEqual(current.id, pl.track_ids[0])
+
+        # Confirmo que sigo en estado de parada
+        status_after_load = self.sut.get_status()
+        self.assertEqual(status_after_load.state, Spotifice.PlaybackState.STOPPED)
+
+        # Llamo a next(): debe avanzar a la segunda pista, pero seguir STOPPED
+        self.sut.next()
+        current_after_next = self.sut.get_current_track()
+        self.assertIsNotNone(current_after_next)
+        self.assertEqual(current_after_next.id, pl.track_ids[1])
+
+        status_after_next = self.sut.get_status()
+        self.assertEqual(
+            status_after_next.state,
+            Spotifice.PlaybackState.STOPPED,
+            "next() no debería arrancar la reproducción si el reproductor estaba parado",
+        )
+
+class PlaybackStatusTests(IceTestCase):
+    """
+    Esta clase usa test/media para poder trabajar con pistas muy cortas (las de test/media)
+    y no tener que esperar mucho tiempo en pasar tests.
+    """
+    render_port = 11001
+    server_port = 11000
+
+    def setUp(self):
+        server_props = {
+            'MediaServerAdapter.Endpoints': f'tcp -p {self.server_port}',
+            'MediaServer.Content': 'test/media',
+            'MediaServer.Playlists': 'playlists'
+        }
+        server_endpoint = f'mediaServer1:default -p {self.server_port} -t 500'
+        self.create_server(server_main, server_props)
+
+        player = GstPlayer()
+        player.start()
+        self.addCleanup(player.shutdown)
+
+        render_props = {
+            'MediaRenderAdapter.Endpoints': f'tcp -p {self.render_port}',
+        }
+        render_endpoint = f'mediaRender1:default -p {self.render_port} -t 500'
+        self.create_server(render_main, render_props, player)
+
+        self.server = self.create_proxy(server_endpoint, Spotifice.MediaServerPrx)
+        self.sut = self.create_proxy(render_endpoint, Spotifice.MediaRenderPrx)
+
+    def test_state_is_stopped_when_exhausted_track(self):
+        """
+        Cuando se agota la pista (sin playlist y repeat=False),
+        el estado del reproductor debe ser STOPPED.
+        """
+        # Uso la primera pista disponible
+        tracks = self.server.get_all_tracks()
+        self.assertGreater(len(tracks), 0)
+
+        self.sut.bind_media_server(self.server)
+        self.sut.set_repeat(False) # repeat desactivado: no se repite la pista
+
+        # Cargo la pista y empiezo a reproducir
+        self.sut.load_track(tracks[0].id)
+        self.sut.play()
+
+        # Dejo que se reproduza 1s.mp3
+        sleep(3)
+
+        # Ahora el estado debe ser STOPPED
+        status = self.sut.get_status()
+        self.assertEqual(status.state, Spotifice.PlaybackState.STOPPED)
+        # La pista sigue siendo la misma, solo que parada
+        self.assertEqual(status.current_track_id, tracks[0].id)
