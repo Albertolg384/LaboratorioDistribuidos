@@ -11,7 +11,9 @@ class TestServer(IceTestCase):
     def setUp(self):
         server_props = {
             'MediaServerAdapter.Endpoints': f'tcp -p {self.server_port}',
-            'MediaServer.Content': 'test/media'
+            'MediaServer.Content': 'test/media',
+
+            'MediaServer.Playlists': 'playlists'
         }
         server_endpoint = f'mediaServer1:default -p {self.server_port} -t 500'
         self.create_server(main, server_props)
@@ -81,3 +83,84 @@ class StreamManagerTests(TestServer):
 
         self.assertEqual(cm.exception.item, 'missing-render-id')
         self.assertEqual(cm.exception.reason, 'No open stream for render')
+
+class PlaylistManagerTests(IceTestCase):
+    server_port = 10010  
+
+    def setUp(self):
+        server_props = {
+            'MediaServerAdapter.Endpoints': f'tcp -p {self.server_port}',
+            'MediaServer.Content': 'media',
+            'MediaServer.Playlists': 'playlists',
+        }
+        server_endpoint = f'mediaServer1:default -p {self.server_port} -t 500'
+        self.create_server(main, server_props)
+        self.sut = self.create_proxy(server_endpoint, Spotifice.MediaServerPrx)
+
+    def test_get_all_playlists_playlist_structure(self):
+        """
+        Compruebo que get_all_playlists() devuelve las playlists
+        y que su estructura (campos) es tan bien.
+        """
+        playlists = self.sut.get_all_playlists()
+        self.assertGreater(len(playlists), 0, "El servidor no ha cargado playlists")
+
+        pl = playlists[0]
+
+        self.assertIsInstance(pl.id, str)
+        self.assertNotEqual(pl.id, "")
+
+        self.assertIsInstance(pl.name, str)
+        self.assertIsInstance(pl.description, str)
+        self.assertIsInstance(pl.owner, str)
+
+        # created_at debe ser un long/int (timestamp)
+        self.assertIsInstance(pl.created_at, int)
+
+        # track_ids debe ser una secuencia de strings
+        self.assertIsInstance(pl.track_ids, list)
+        for tid in pl.track_ids:
+            self.assertIsInstance(tid, str)
+
+    def test_get_playlist_with_invalid_id_raises_exception(self):
+        """
+        Comprueba que get_playlist() genera un PlaylistError si el
+        ID no es válido. Intento recuperar una playlist con un identificador
+        inexistente y verifica que MusicLibrary genere un PlaylistError que
+        contenga el identificador no valido en la carga de la excepcion.
+        """
+        invalid_id = "non-existent-playlist-id"
+
+        with self.assertRaises(Spotifice.PlaylistError) as cm:
+            self.sut.get_playlist(invalid_id)
+
+        exc = cm.exception
+        self.assertEqual(exc.item, invalid_id)
+
+    
+    def test_playlist_tracks_exist_in_music_library(self):
+        """
+        Comprueba que todas las entradas de la playlist hagan referencia
+        a pistas validas de la biblioteca.
+
+        Recorro todas las playlist y compruebo que cada track_id referenciado
+        corresponde a una pista real recuperable mediante get_track_info().
+        """
+        playlists = self.sut.get_all_playlists()
+        self.assertGreater(len(playlists), 0, "El servidor no ha cargado playlists")
+
+        for pl in playlists:
+            for t_id in pl.track_ids:
+                track = self.sut.get_track_info(t_id)
+                self.assertEqual(track.id, t_id)
+
+    def test_playlists_have_non_empty_names(self):
+        """
+        Compruebo que las playlist tengan nombres que no esten vacios ni en blanco.
+        """
+        playlists = self.sut.get_all_playlists()
+        self.assertGreater(len(playlists), 0, "El servidor no ha cargado playlists")
+
+        for pl in playlists:
+            self.assertIsInstance(pl.name, str)
+            self.assertNotEqual(pl.name.strip(), "")
