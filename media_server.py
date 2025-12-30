@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 
+import calendar
+import hashlib
+import secrets
 import json
 import logging
 import sys
@@ -7,17 +10,40 @@ from datetime import datetime
 from pathlib import Path
 
 import Ice
-from Ice import identityToString as id2str
 
-Ice.loadSlice('-I{} spotifice_v1.ice'.format(Ice.getSliceDir()))
+Ice.loadSlice('-I{} spotifice_v2.ice'.format(Ice.getSliceDir()))
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MediaServer")
 
 
+def parse_utc_format_to_timestamp(value: str) -> int:
+    """
+    Parse UTC format like '2025-12-30T00:00:00Z' to unix timestamp (seconds).
+    """
+    try:
+        dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        return int(calendar.timegm(dt.timetuple()))
+    except Exception as e:
+        raise ValueError(f"Invalid datetime '{value}': {e}")
+
+def parse_ddmmyyyy_to_timestamp(value: str) -> int:
+    """
+    Parse '30-12-2025' to unix timestamp (seconds), treated as UTC.
+    """
+    try:
+        dt = datetime.strptime(value, "%d-%m-%Y")
+        return int(calendar.timegm(dt.timetuple()))
+    except Exception as e:
+        raise ValueError(f"Invalid date '{value}': {e}")
+
+def verify_password(password: str, salt: str, digest: str) -> bool:
+    calc = hashlib.md5((password + salt).encode("utf-8")).hexdigest()
+    return secrets.compare_digest(calc, digest)
+
 class StreamedFile:
-    def __init__(self, track_info, media_dir):
+    def __init__(self, track_info: Spotifice.TrackInfo, media_dir):
         self.track = track_info
         filepath = media_dir / track_info.filename
 
@@ -26,18 +52,16 @@ class StreamedFile:
         except Exception as e:
             raise Spotifice.IOError(track_info.filename, f"Error opening media file: {e}")
 
-    def read(self, size):
+    def read(self, size) -> bytes:
         return self.file.read(size)
 
-    def close(self):
+    def close(self) -> None:
         try:
             if self.file:
                 self.file.close()
         except Exception as e:
             logger.error(f"Error closing file for track '{self.track.id}': {e}")
 
-    def __repr__(self):
-        return f"<StreamState '{self.track.id}'>"
 
 class MediaServerI(Spotifice.MediaServer):
     def __init__(self, media_dir, playlist_dir):
@@ -201,15 +225,35 @@ class MediaServerI(Spotifice.MediaServer):
 
 def main(ic):
     properties = ic.getProperties()
-    media_dir = properties.getPropertyWithDefault(
-        'MediaServer.Content', 'media')
-    playlist_dir = properties.getPropertyWithDefault('MediaServer.Playlists', 'playlists')
 
-    servant = MediaServerI(Path(media_dir), Path(playlist_dir))
-    
+    media_dir = properties.getPropertyWithDefault(
+        'MediaServer.Content',
+        'media'
+    )
+
+    playlist_dir = properties.getPropertyWithDefault(
+        'MediaServer.Playlists',
+        'playlists'
+    )
+
+    users_file = properties.getPropertyWithDefault(
+        'MediaServer.UsersFile',
+        'users.json'
+    )
 
     adapter = ic.createObjectAdapter("MediaServerAdapter")
-    proxy = adapter.add(servant, ic.stringToIdentity("mediaServer1"))
+
+    servant = MediaServerI(
+        Path(media_dir),
+        Path(playlist_dir),
+        Path(users_file)
+    )
+
+    proxy = adapter.add(
+        servant,
+        ic.stringToIdentity("mediaServer1")
+    )
+
     logger.info(f"MediaServer: {proxy}")
 
     adapter.activate()
