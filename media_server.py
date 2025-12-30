@@ -62,6 +62,33 @@ class StreamedFile:
         except Exception as e:
             logger.error(f"Error closing file for track '{self.track.id}': {e}")
 
+class SecureStreamManagerI(Spotifice.SecureStreamManager):
+    """
+    Per session object (per client). Implements a session + SecureStreamManager.
+    """
+
+    def __init__(self, media_server: "MediaServerI", user_info: Spotifice.UserInfo):
+        self.server = media_server
+        self.user_info = user_info
+        self.stream = None
+
+    # ---- Session ----
+    def get_user_info(self, current=None):
+        return self.user_info
+    
+    def close(self, current=None):
+        # Idempotente: cierro stream si lo hay y elimino/destruyo ese objeto remoto
+        self.close_stream(current)
+        try:
+            if current is not None:
+                current.adapter.remove(current.id)
+                logger.info(
+                    "Session closed and SecureStreamManager eliminated: %s",
+                    Ice.identityToString(current.id),
+                )
+        except Exception as e:
+            # close() debe ser idempotente: si ya no existe se ignorara
+            logger.warning("SecureStreamManager remove failed (ignored): %s", e)
 
 class MediaServerI(Spotifice.MediaServer):
     def __init__(self, media_dir, playlist_dir):
