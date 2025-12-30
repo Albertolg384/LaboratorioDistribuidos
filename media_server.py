@@ -68,13 +68,13 @@ class SecureStreamManagerI(Spotifice.SecureStreamManager):
     """
 
     def __init__(self, media_server: "MediaServerI", user_info: Spotifice.UserInfo):
-        self.server = media_server
-        self.user_info = user_info
-        self.stream = None
+        self._server = media_server
+        self._user_info = user_info
+        self.stream = None # StreamedFile o None
 
     # ---- Session ----
     def get_user_info(self, current=None):
-        return self.user_info
+        return self._user_info
     
     def close(self, current=None):
         # Idempotente: cierro stream si lo hay y elimino/destruyo ese objeto remoto
@@ -89,6 +89,61 @@ class SecureStreamManagerI(Spotifice.SecureStreamManager):
         except Exception as e:
             # close() debe ser idempotente: si ya no existe se ignorara
             logger.warning("SecureStreamManager remove failed (ignored): %s", e)
+
+    # ---- SecureStreamManager ----
+    def open_stream(self, track_id, current=None):
+        self._server.ensure_track_exists(track_id)
+
+        # Si habia otro stream abierto, lo cierro
+        self.close_stream(current)
+
+        track = self._server.tracks[track_id]
+        self._stream = StreamedFile(track, self._server.media_dir)
+
+        logger.info(
+            "User '%s' open_stream(track='%s')",
+            self._user_info.username,
+            track_id
+        )
+
+    def close_stream(self, current=None):
+        if self._stream is not None:
+            track_id = self._stream.track.id
+            self._stream.close()
+            self._stream = None
+
+            session_id = Ice.identityToString(current.id) if current else "unknown"
+
+            logger.info(
+                "Closed stream: session='%s', user='%s', track='%s'",
+                session_id,
+                self._user_info.username,
+                track_id,
+            )
+
+    def get_audio_chunk(self, chunk_size, current=None):
+        if self._stream is None:
+            raise Spotifice.StreamError(reason="No open stream")
+        
+        try:
+            data = self._stream.read(chunk_size)
+
+            if not data:
+
+                logger.info(
+                    "Track exhausted for user '%s': '%s'",
+                    self._user_info.username,
+                    self._stream.track.id,
+                )
+
+                self.close_stream(current)
+
+            return data
+        
+        except Exception as e:
+            raise Spotifice.IOError(
+                self._stream.track.filename, f"Error reading file: {e}"
+            )
 
 class MediaServerI(Spotifice.MediaServer):
     def __init__(self, media_dir, playlist_dir):
@@ -198,44 +253,6 @@ class MediaServerI(Spotifice.MediaServer):
     def get_track_info(self, track_id, current=None):
         self.ensure_track_exists(track_id)
         return self.tracks[track_id]
-
-    # ---- StreamManager ----
-    def open_stream(self, track_id, render_id, current=None):
-        str_render_id = id2str(render_id)
-        self.ensure_track_exists(track_id)
-
-        if not render_id.name:
-            raise Spotifice.BadIdentity(str_render_id, "Invalid render identity")
-
-        self.active_streams[str_render_id] = StreamedFile(
-            self.tracks[track_id], self.media_dir)
-
-        logger.info("Open stream for track '{}' on render '{}'".format(
-            track_id, str_render_id))
-
-    def close_stream(self, render_id, current=None):
-        str_render_id = id2str(render_id)
-        if stream_state := self.active_streams.pop(str_render_id, None):
-            stream_state.close()
-            logger.info(f"Closed stream for render '{str_render_id}'")
-
-    def get_audio_chunk(self, render_id, chunk_size, current=None):
-        str_render_id = id2str(render_id)
-        try:
-            streamed_file = self.active_streams[str_render_id]
-        except KeyError:
-            raise Spotifice.StreamError(str_render_id, "No open stream for render")
-
-        try:
-            data = streamed_file.read(chunk_size)
-            if not data:
-                logger.info(f"Track exhausted: '{streamed_file.track.id}'")
-                self.close_stream(render_id, current)
-            return data
-
-        except Exception as e:
-            raise Spotifice.IOError(
-                streamed_file.track.filename, f"Error reading file: {e}")
     
     # PlaylistManager
     def get_all_playlists(self, current=None):
