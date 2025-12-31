@@ -166,6 +166,7 @@ class MediaServerI(Spotifice.MediaServer):
         self.load_playlists()
         self.load_users()
 
+    # ---- Metodos de apoyo ----
     def ensure_track_exists(self, track_id)-> None:
         if track_id not in self.tracks:
             raise Spotifice.TrackError(track_id, "Track not found")
@@ -288,6 +289,10 @@ class MediaServerI(Spotifice.MediaServer):
 
         logger.info("Load users: %d users", loaded_users_counter)
 
+    def new_session_identity(self) -> Ice.Identity:
+        self.session_counter += 1
+        return Ice.Identity(name=f"session{self.session_counter}", category="session")
+    
     # ---- MusicLibrary ----
     def get_all_tracks(self, current=None):
         return list(self.tracks.values())
@@ -308,6 +313,43 @@ class MediaServerI(Spotifice.MediaServer):
             raise Spotifice.PlaylistError(
                 playlist_id, "Playlist not found"
             )
+    
+    # ---- AuthManager ----
+    def authenticate(self, media_render, username, password, current=None):
+        """
+        Metodo que funciona como una factoria de objetos remotos (SecureStreamManager)
+        """
+        # Compruebo que el render es alcanzable para el servidor.
+        try:
+            proxy = media_render.ice_timeout(500)
+            proxy.ice_ping()
+        except Ice.Exception as e:
+            raise Spotifice.BadReference(reason=f"MediaRender not reachable: {e}")
+
+        # Compruebo que sea un usuario valido
+        if username not in self.users:
+            raise Spotifice.AuthError(username, "Invalid user")
+
+        user_data = self.users[username]
+        salt = user_data["salt"]
+        digest = user_data["digest"]
+
+        # Compruebo la password
+        if not verify_password(password, salt, digest):
+            raise Spotifice.AuthError(username, "Invalid password")
+
+        # Creo el objeto de la sesion (SecureStreamManager) y devuelvo el proxy
+        # que realmente necesito
+        if current is None:
+            raise RuntimeError("remote invocation required")
+
+        session_identity = self.new_session_identity()
+        servant = SecureStreamManagerI(self, user_data["info"])
+        session_proxy = current.adapter.add(servant, session_identity)
+        typed_session_proxy = Spotifice.SecureStreamManagerPrx.uncheckedCast(session_proxy)
+
+        logger.info("Authenticated user '%s'. Session: %s", username, typed_session_proxy)
+        return typed_session_proxy
 
 def main(ic):
     properties = ic.getProperties()
