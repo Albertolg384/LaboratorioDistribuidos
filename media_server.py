@@ -70,7 +70,7 @@ class SecureStreamManagerI(Spotifice.SecureStreamManager):
     def __init__(self, media_server: "MediaServerI", user_info: Spotifice.UserInfo):
         self._server = media_server
         self._user_info = user_info
-        self.stream = None # StreamedFile o None
+        self._stream = None # StreamedFile o None
 
     # ---- Session ----
     def get_user_info(self, current=None):
@@ -158,6 +158,9 @@ class MediaServerI(Spotifice.MediaServer):
 
         # users
         self.users = {}
+
+        # Contador para identidades de sesion
+        self.session_counter = 0
 
         self.load_media()
         self.load_playlists()
@@ -279,7 +282,7 @@ class MediaServerI(Spotifice.MediaServer):
                 }
 
                 loaded_users_counter += 1
-                
+
             except Exception as e:
                 logger.error("Invalid user entry '%s' in users file: %s", username, e)
 
