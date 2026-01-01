@@ -196,7 +196,7 @@ class MediaServerI(Spotifice.MediaServer):
 
         loaded_playlist_counter = 0
         for filepath in sorted(self.playlist_dir.iterdir()):
-            if not filepath.is_file() or filepath.suffix.lower() not in {"playlist", ".json"}:
+            if not filepath.is_file() or filepath.suffix.lower() not in {".playlist", ".json"}:
                 continue
 
             try:
