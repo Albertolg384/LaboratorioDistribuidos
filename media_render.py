@@ -229,7 +229,6 @@ class MediaRenderI(Spotifice.MediaRender):
             raise Spotifice.PlayerError(reason="Already playing")
 
         # Estado STOPPED: empezamos desde el principio
-        r_id = self.render_id
         def get_chunk_hook(chunk_size):
             try:
                 return self.secure_stream_manager.get_audio_chunk(chunk_size)
@@ -242,7 +241,7 @@ class MediaRenderI(Spotifice.MediaRender):
 
         try:
             # Abro un nuevo stream desde el principio de la pista actual
-            self.server.open_stream(self.current_track.id, r_id)
+            self.secure_stream_manager.open_stream(self.current_track.id)
         except Spotifice.BadIdentity as e:
             logger.error(f"Error starting stream: {e.reason}")
             raise Spotifice.StreamError(reason="Stream setup failed")
