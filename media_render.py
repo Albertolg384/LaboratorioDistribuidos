@@ -6,7 +6,6 @@ import sys
 from contextlib import contextmanager
 
 import Ice
-from Ice import identityToString as id2str
 
 from gst_player import GstPlayer
 
@@ -20,7 +19,10 @@ logger = logging.getLogger("MediaRender")
 class MediaRenderI(Spotifice.MediaRender):
     def __init__(self, player):
         self.player = player
-        self.server: Spotifice.MediaServerPrx = None
+
+        self.server: Spotifice.MediaServerPrx | None = None
+        self.secure_stream_manager : Spotifice.SecureStreamManagerPrx | None = None
+
         self.current_track: Spotifice.TrackInfo | None = None
 
         # Estado de la playlist en el render
@@ -34,9 +36,6 @@ class MediaRenderI(Spotifice.MediaRender):
         # Contiene el "camino" de pistas anteriores, sin incluir la actual
         self.history: list[str] = []
 
-        # Identidad del render (para poder hacer open_stream / get_audio_chunk automaticos)
-        self.render_id: Ice.Identity | None = None
-
         # Lock para proteger cambios de estado desde el hook de pista agotada
         self.state_lock = threading.Lock()
 
@@ -47,6 +46,8 @@ class MediaRenderI(Spotifice.MediaRender):
     def ensure_server_bound(self):
         if not self.server:
             raise Spotifice.BadReference(reason="No MediaServer bound")
+        if not self.secure_stream_manager:
+            raise Spotifice.BadReference(reason="No SecureStreamManager bound")
     
     def get_playback_state_enum(self) -> Spotifice.PlaybackState:
         """
@@ -62,25 +63,42 @@ class MediaRenderI(Spotifice.MediaRender):
 
     # --- RenderConnectivity ---
 
-    def bind_media_server(self, media_server, current=None):
+    def bind_media_server(self, media_server, secure_stream_mng, current=None):
         try:
-            proxy = media_server.ice_timeout(500)
-            proxy.ice_ping()
-        except Ice.ConnectionRefusedException as e:
+            media_server.ice_timeout(500).ice_ping()
+        except Ice.Exception as e:
             raise Spotifice.BadReference(reason=f"MediaServer not reachable: {e}")
 
-        self.server = media_server
+        # Validar que el SecureStreamManager es alcanzable
+        try:
+            secure_stream_mng.ice_timeout(500).ice_ping()
+        except Ice.Exception as e:
+            raise Spotifice.BadReference(reason=f"SecureStreamManager not reachable: {e}")
 
-        # Cambiar de MediaServer implica reiniciar historico y estado de playlist
+        self.server = media_server
+        self.secure_stream_manager = secure_stream_mng
+
+        # Cambiar de MediaServer / Session implica reiniciar historico y estado de playlist
         self.history.clear()
         self.current_playlist = None
         self.playlist_index = 0
 
-        logger.info(f"Bound to MediaServer '{id2str(media_server.ice_getIdentity())}'")
+        logger.info(
+            "Bound to MediaServer '%s' with SecureStreamManager '%s'",
+            str(media_server),
+            str(secure_stream_mng),
+        )
 
     def unbind_media_server(self, current=None):
+
+        # Aqui paro la reproduccion y cierro el stream (si existe), pero NO cierro
+        # la sesion aqui: el cierre de sesion es responsabilidad del cliente haciendo la
+        # llamada al close()
         self.stop(current)
+
         self.server = None
+        self.secure_stream_manager = None
+
 
         self.history.clear()
         self.current_playlist = None
@@ -127,7 +145,7 @@ class MediaRenderI(Spotifice.MediaRender):
         """
         self.ensure_server_bound()
         
-        # Siempro dejao el reproductor parado al terminar
+        # Siempro dejo el reproductor parado al terminar
         # (tanto si estaba PLAYING como PAUSED)
         if self.player.is_playing():
             self.stop(current)
@@ -197,9 +215,6 @@ class MediaRenderI(Spotifice.MediaRender):
         if not self.current_track:
             raise Spotifice.TrackError(reason="No track loaded")
 
-        # Guardo la identidad del render para poder ese "play automatico".
-        self.render_id = current.id
-
         state = self.player.get_state()
         logger.debug(f"play() called. Player state: {state}")
 
@@ -213,11 +228,11 @@ class MediaRenderI(Spotifice.MediaRender):
         if state == "PLAYING":
             raise Spotifice.PlayerError(reason="Already playing")
 
-        # Estado STOPPED: empezamos desde el principio de la pista actual
+        # Estado STOPPED: empezamos desde el principio
         r_id = self.render_id
         def get_chunk_hook(chunk_size):
             try:
-                return self.server.get_audio_chunk(r_id, chunk_size)
+                return self.secure_stream_manager.get_audio_chunk(chunk_size)
             except Spotifice.IOError as e:
                 logger.error(e)
             except Ice.Exception as e:
@@ -336,22 +351,21 @@ class MediaRenderI(Spotifice.MediaRender):
         
     def start_playback_for_current_track(self):
         """
-        Inicia la reproduccion de la pista actual usando self.render_id y
+        Inicia la reproduccion de la pista actual usando SecureStreamManager y
         self.current_track.
         """
         with self.state_lock:
-            if not self.server or not self.current_track or not self.render_id:
+            if not self.server or not self.current_track or not self.secure_stream_manager:
                 logger.warning(
-                    "Auto-playback aborted: no found server or current_track or render_id"
+                    "Auto-playback aborted: missing server/stream_manager/current_track"
                 )
                 return
 
-            r_id = self.render_id
             track_id = self.current_track.id
 
             def get_chunk_hook(chunk_size):
                 try:
-                    return self.server.get_audio_chunk(r_id, chunk_size)
+                    return self.secure_stream_manager.get_audio_chunk(chunk_size)
                 except Spotifice.IOError as e:
                     logger.error(e)
                 except Ice.Exception as e:
@@ -362,14 +376,7 @@ class MediaRenderI(Spotifice.MediaRender):
             self.player.stop()
 
             try:
-                self.server.open_stream(track_id, r_id)
-            except Spotifice.BadIdentity as e:
-                logger.error(
-                    "Auto playback: error starting stream for '%s': %s",
-                    track_id,
-                    e.reason,
-                )
-                return
+                self.secure_stream_manager.open_stream(track_id)
             except Spotifice.TrackError as e:
                 logger.error(
                     "Auto playback: track error for '%s': %s",
@@ -384,6 +391,14 @@ class MediaRenderI(Spotifice.MediaRender):
                     e.reason,
                 )
                 return
+            except Ice.Exception as e:
+                logger.error(
+                    "Auto playback: ICE error opening stream for '%s': %s",
+                    track_id,
+                    e
+                )
+                return
+
 
             self.player.configure(
                 get_chunk_hook,
@@ -396,8 +411,13 @@ class MediaRenderI(Spotifice.MediaRender):
                 logger.info("Auto playback started for track '%s'", track_id)
 
     def stop(self, current=None):
-        if self.server and current:
-            self.server.close_stream(current.id)
+        # Cerrar stream si existe
+        if self.secure_stream_manager:
+            try:
+                self.secure_stream_manager.close_stream()
+            except Ice.Exception:
+                # Si la sesion ya no existe, paso, no me cargo el stop()
+                pass
 
         if not self.player.stop():
             raise Spotifice.PlayerError(reason="Failed to confirm stop")
