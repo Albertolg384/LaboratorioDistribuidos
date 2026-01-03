@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 
+import calendar
+import hashlib
+import secrets
 import json
 import logging
 import sys
@@ -7,17 +10,40 @@ from datetime import datetime
 from pathlib import Path
 
 import Ice
-from Ice import identityToString as id2str
 
-Ice.loadSlice('-I{} spotifice_v1.ice'.format(Ice.getSliceDir()))
+Ice.loadSlice('-I{} spotifice_v2.ice'.format(Ice.getSliceDir()))
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MediaServer")
 
 
+def parse_utc_format_to_timestamp(value: str) -> int:
+    """
+    Parse UTC format like '2025-12-30T00:00:00Z' to unix timestamp (seconds).
+    """
+    try:
+        dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        return int(calendar.timegm(dt.timetuple()))
+    except Exception as e:
+        raise ValueError(f"Invalid datetime '{value}': {e}")
+
+def parse_ddmmyyyy_to_timestamp(value: str) -> int:
+    """
+    Parse '30-12-2025' to unix timestamp (seconds), treated as UTC.
+    """
+    try:
+        dt = datetime.strptime(value, "%d-%m-%Y")
+        return int(calendar.timegm(dt.timetuple()))
+    except Exception as e:
+        raise ValueError(f"Invalid date '{value}': {e}")
+
+def verify_password(password: str, salt: str, digest: str) -> bool:
+    calc = hashlib.md5((password + salt).encode("utf-8")).hexdigest()
+    return secrets.compare_digest(calc, digest)
+
 class StreamedFile:
-    def __init__(self, track_info, media_dir):
+    def __init__(self, track_info: Spotifice.TrackInfo, media_dir):
         self.track = track_info
         filepath = media_dir / track_info.filename
 
@@ -26,38 +52,126 @@ class StreamedFile:
         except Exception as e:
             raise Spotifice.IOError(track_info.filename, f"Error opening media file: {e}")
 
-    def read(self, size):
+    def read(self, size) -> bytes:
         return self.file.read(size)
 
-    def close(self):
+    def close(self) -> None:
         try:
             if self.file:
                 self.file.close()
         except Exception as e:
             logger.error(f"Error closing file for track '{self.track.id}': {e}")
 
-    def __repr__(self):
-        return f"<StreamState '{self.track.id}'>"
+class SecureStreamManagerI(Spotifice.SecureStreamManager):
+    """
+    Per session object (per client). Implements a session + SecureStreamManager.
+    """
+
+    def __init__(self, media_server: "MediaServerI", user_info: Spotifice.UserInfo):
+        self._server = media_server
+        self._user_info = user_info
+        self._stream = None # StreamedFile o None
+
+    # ---- Session ----
+    def get_user_info(self, current=None):
+        return self._user_info
+    
+    def close(self, current=None):
+        # Idempotente: cierro stream si lo hay y elimino/destruyo ese objeto remoto
+        self.close_stream(current)
+        try:
+            if current is not None:
+                current.adapter.remove(current.id)
+                logger.info(
+                    "Session closed and SecureStreamManager eliminated: %s",
+                    Ice.identityToString(current.id),
+                )
+        except Exception as e:
+            # close() debe ser idempotente: si ya no existe se ignorara
+            logger.warning("SecureStreamManager remove failed (ignored): %s", e)
+
+    # ---- SecureStreamManager ----
+    def open_stream(self, track_id, current=None):
+        self._server.ensure_track_exists(track_id)
+
+        # Si habia otro stream abierto, lo cierro
+        self.close_stream(current)
+
+        track = self._server.tracks[track_id]
+        self._stream = StreamedFile(track, self._server.media_dir)
+
+        logger.info(
+            "User '%s' open_stream(track='%s')",
+            self._user_info.username,
+            track_id
+        )
+
+    def close_stream(self, current=None):
+        if self._stream is not None:
+            track_id = self._stream.track.id
+            self._stream.close()
+            self._stream = None
+
+            session_id = Ice.identityToString(current.id) if current else "unknown"
+
+            logger.info(
+                "Closed stream: session='%s', user='%s', track='%s'",
+                session_id,
+                self._user_info.username,
+                track_id,
+            )
+
+    def get_audio_chunk(self, chunk_size, current=None):
+        if self._stream is None:
+            raise Spotifice.StreamError(reason="No open stream")
+        
+        try:
+            data = self._stream.read(chunk_size)
+
+            if not data:
+
+                logger.info(
+                    "Track exhausted for user '%s': '%s'",
+                    self._user_info.username,
+                    self._stream.track.id,
+                )
+
+                self.close_stream(current)
+
+            return data
+        
+        except Exception as e:
+            raise Spotifice.IOError(
+                self._stream.track.filename, f"Error reading file: {e}"
+            )
 
 class MediaServerI(Spotifice.MediaServer):
-    def __init__(self, media_dir, playlist_dir):
+    def __init__(self, media_dir, playlist_dir, users_file):
         self.media_dir = Path(media_dir)
         self.playlist_dir = Path(playlist_dir)
+        self.users_file = Path(users_file)
 
-        self.tracks: dict[str, Spotifice.TrackInfo] = {}
-        self.active_streams: dict[str, StreamedFile] = {}   # media_render_id -> StreamedFile
+        self.tracks = {}
         
         # playlists
-        self.playlists: dict[str, Spotifice.Playlist] = {}
+        self.playlists = {}
+
+        # users
+        self.users = {}
+
+        # Contador para identidades de sesion
+        self.session_counter = 0
 
         self.load_media()
         self.load_playlists()
+        self.load_users()
 
-    def ensure_track_exists(self, track_id):
+    # ---- Metodos de apoyo ----
+    def ensure_track_exists(self, track_id)-> None:
         if track_id not in self.tracks:
             raise Spotifice.TrackError(track_id, "Track not found")
 
-    def load_media(self):
+    def load_media(self)-> None:
         for filepath in sorted(Path(self.media_dir).iterdir()):
             if not filepath.is_file() or filepath.suffix.lower() != ".mp3":
                 continue
@@ -67,51 +181,43 @@ class MediaServerI(Spotifice.MediaServer):
         logger.info(f"Load media:  {len(self.tracks)} tracks")
 
     @staticmethod
-    def track_info(filepath):
-        return  Spotifice.TrackInfo(
+    def track_info(filepath) -> Spotifice.TrackInfo:
+        return Spotifice.TrackInfo(
             id=filepath.name,
             title=filepath.stem,
             filename=filepath.name)
     
     # Carga de playlists
 
-    def load_playlists(self):
+    def load_playlists(self) -> None:
         if not self.playlist_dir.exists():
             logger.warning(f"Playlist directory does not exist: {self.playlist_dir}")
             return
 
-        count = 0
+        loaded_playlist_counter = 0
         for filepath in sorted(self.playlist_dir.iterdir()):
-            if not filepath.is_file() or not filepath.suffix.lower().endswith("playlist"):
+            if not filepath.is_file() or filepath.suffix.lower() not in {".playlist", ".json"}:
                 continue
 
             try:
-                with filepath.open("r", encoding="utf-8") as f:
-                    data = json.load(f)
+                data = json.loads(filepath.read_text(encoding="utf-8"))
+                playlist_id = str(data["id"])
+                name = str(data.get("name", ""))
+                description = str(data.get("description", ""))
+                owner = str(data.get("owner", ""))
 
-                playlist_id = data["id"]
-                name = data.get("name", "")
-                description = data.get("description", "")
-                owner = data.get("owner", "")
-                created_at_str = data.get("created_at", "").strip()
+                created_at_str = str(data.get("created_at", ""))
+                try:
+                    created_at = parse_ddmmyyyy_to_timestamp(created_at_str)
+                except Exception:
+                    created_at = parse_utc_format_to_timestamp(created_at_str)
+
                 track_ids = data.get("track_ids", [])
-
-                # Parseo fecha "dd-mm-aaaa" a timestamp.
-                created_at = 0
-                if created_at_str:
-                    try:
-                        dt = datetime.strptime(created_at_str, "%d-%m-%Y")
-                        created_at = int(dt.timestamp())
-                    except ValueError:
-                        logger.warning(
-                            f"Invalid created_at format '{created_at_str}' "
-                            f"in playlist '{playlist_id}', using 0"
-                        )
-
                 # Advierto a traves de logs si alguna pista no existe en el MediaServer.
                 # Construyo una lista de tracks validos
                 valid_track_ids = []
                 for tid in track_ids:
+                    tid = str(tid)
                     if tid in self.tracks:
                         valid_track_ids.append(tid)
                     else:
@@ -124,22 +230,69 @@ class MediaServerI(Spotifice.MediaServer):
                     )
 
                 playlist = Spotifice.Playlist(
-                    id=playlist_id,
-                    name=name,
-                    description=description,
-                    owner=owner,
+                    id=str(playlist_id),
+                    name=str(name),
+                    description=str(description),
+                    owner=str(owner),
                     created_at=created_at,
                     track_ids=valid_track_ids,
                 )
 
                 self.playlists[playlist_id] = playlist
-                count += 1
+                loaded_playlist_counter += 1
 
             except Exception as e:
                 logger.error(f"Error loading playlist from '{filepath}': {e}")
 
-        logger.info(f"Load playlists: {count} playlists")
+        logger.info(f"Load playlists: {loaded_playlist_counter} playlists")
+    
+    # Carga de usuarios
 
+    def load_users(self) -> None:
+        try:
+            raw = self.users_file.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except Exception as e:
+            raise Spotifice.IOError(str(self.users_file), f"Error loading users file: {e}")
+
+        loaded_users_counter = 0
+        for username, user_data in data.items():
+            try:
+                username = str(username)
+                fullname = str(user_data["fullname"])
+                email = str(user_data["email"])
+                is_premium = bool(user_data["is_premium"])
+                created_at_str = str(user_data["created_at"])
+                salt = str(user_data["salt"])
+                digest = str(user_data["digest"])
+
+                created_at = parse_utc_format_to_timestamp(created_at_str)
+
+                info = Spotifice.UserInfo(
+                    username=username,
+                    fullname=fullname,
+                    email=email,
+                    is_premium=is_premium,
+                    created_at=created_at,
+                )
+
+                self.users[username] = {
+                    "info": info,
+                    "salt": salt,
+                    "digest": digest,
+                }
+
+                loaded_users_counter += 1
+
+            except Exception as e:
+                logger.error("Invalid user entry '%s' in users file: %s", username, e)
+
+        logger.info("Load users: %d users", loaded_users_counter)
+
+    def new_session_identity(self) -> Ice.Identity:
+        self.session_counter += 1
+        return Ice.Identity(name=f"session{self.session_counter}", category="session")
+    
     # ---- MusicLibrary ----
     def get_all_tracks(self, current=None):
         return list(self.tracks.values())
@@ -147,44 +300,6 @@ class MediaServerI(Spotifice.MediaServer):
     def get_track_info(self, track_id, current=None):
         self.ensure_track_exists(track_id)
         return self.tracks[track_id]
-
-    # ---- StreamManager ----
-    def open_stream(self, track_id, render_id, current=None):
-        str_render_id = id2str(render_id)
-        self.ensure_track_exists(track_id)
-
-        if not render_id.name:
-            raise Spotifice.BadIdentity(str_render_id, "Invalid render identity")
-
-        self.active_streams[str_render_id] = StreamedFile(
-            self.tracks[track_id], self.media_dir)
-
-        logger.info("Open stream for track '{}' on render '{}'".format(
-            track_id, str_render_id))
-
-    def close_stream(self, render_id, current=None):
-        str_render_id = id2str(render_id)
-        if stream_state := self.active_streams.pop(str_render_id, None):
-            stream_state.close()
-            logger.info(f"Closed stream for render '{str_render_id}'")
-
-    def get_audio_chunk(self, render_id, chunk_size, current=None):
-        str_render_id = id2str(render_id)
-        try:
-            streamed_file = self.active_streams[str_render_id]
-        except KeyError:
-            raise Spotifice.StreamError(str_render_id, "No open stream for render")
-
-        try:
-            data = streamed_file.read(chunk_size)
-            if not data:
-                logger.info(f"Track exhausted: '{streamed_file.track.id}'")
-                self.close_stream(render_id, current)
-            return data
-
-        except Exception as e:
-            raise Spotifice.IOError(
-                streamed_file.track.filename, f"Error reading file: {e}")
     
     # PlaylistManager
     def get_all_playlists(self, current=None):
@@ -198,18 +313,75 @@ class MediaServerI(Spotifice.MediaServer):
             raise Spotifice.PlaylistError(
                 playlist_id, "Playlist not found"
             )
+    
+    # ---- AuthManager ----
+    def authenticate(self, media_render, username, password, current=None):
+        """
+        Metodo que funciona como una factoria de objetos remotos (SecureStreamManager)
+        """
+        # Compruebo que el render es alcanzable para el servidor.
+        try:
+            proxy = media_render.ice_timeout(500)
+            proxy.ice_ping()
+        except Ice.Exception as e:
+            raise Spotifice.BadReference(reason=f"MediaRender not reachable: {e}")
+
+        # Compruebo que sea un usuario valido
+        if username not in self.users:
+            raise Spotifice.AuthError(username, "Invalid user")
+
+        user_data = self.users[username]
+        salt = user_data["salt"]
+        digest = user_data["digest"]
+
+        # Compruebo la password
+        if not verify_password(password, salt, digest):
+            raise Spotifice.AuthError(username, "Invalid password")
+
+        # Creo el objeto de la sesion (SecureStreamManager) y devuelvo el proxy
+        # que realmente necesito
+        if current is None:
+            raise RuntimeError("remote invocation required")
+
+        session_identity = self.new_session_identity()
+        servant = SecureStreamManagerI(self, user_data["info"])
+        session_proxy = current.adapter.add(servant, session_identity)
+        typed_session_proxy = Spotifice.SecureStreamManagerPrx.uncheckedCast(session_proxy)
+
+        logger.info("Authenticated user '%s'. Session: %s", username, typed_session_proxy)
+        return typed_session_proxy
 
 def main(ic):
     properties = ic.getProperties()
-    media_dir = properties.getPropertyWithDefault(
-        'MediaServer.Content', 'media')
-    playlist_dir = properties.getPropertyWithDefault('MediaServer.Playlists', 'playlists')
 
-    servant = MediaServerI(Path(media_dir), Path(playlist_dir))
-    
+    media_dir = properties.getPropertyWithDefault(
+        'MediaServer.Content',
+        'media'
+    )
+
+    playlist_dir = properties.getPropertyWithDefault(
+        'MediaServer.Playlists',
+        'playlists'
+    )
+
+    users_file = properties.getPropertyWithDefault(
+        'MediaServer.UsersFile',
+        'users.json'
+    )
 
     adapter = ic.createObjectAdapter("MediaServerAdapter")
-    proxy = adapter.add(servant, ic.stringToIdentity("mediaServer1"))
+
+    servant = MediaServerI(
+        Path(media_dir),
+        Path(playlist_dir),
+        Path(users_file)
+    )
+
+    proxy = adapter.add(
+        servant,
+        ic.stringToIdentity("mediaServer1")
+    )
+
     logger.info(f"MediaServer: {proxy}")
 
     adapter.activate()
