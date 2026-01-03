@@ -593,6 +593,17 @@ class PlaybackTests(TestRender):
             "next() no debería arrancar la reproducción si el reproductor estaba parado",
         )
 
+    def test_bind_media_server_invalidates_old_stream(self):
+
+        stream1 = self.server.authenticate(self.sut, self.username, self.password)
+        self.sut.bind_media_server(self.server, stream1)
+
+        stream2 = self.server.authenticate(self.sut, self.username, self.password)
+        self.sut.bind_media_server(self.server, stream2)
+
+        with self.assertRaises(Spotifice.StreamError):
+            stream1.get_audio_chunk(1024)
+
 class PlaybackStatusTests(IceTestCase):
     """
     Esta clase usa test/media para poder trabajar con pistas muy cortas (las de test/media)

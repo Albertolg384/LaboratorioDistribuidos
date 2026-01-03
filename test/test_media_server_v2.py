@@ -165,6 +165,35 @@ class SecureStreamManagerTests(TestServer):
 
         self.assertEqual(cm.exception.reason, 'No open stream')
 
+    def test_close_stream_manager(self):
+        stream = self._auth()
+        track_id = self.sut.get_all_tracks()[0].id
+
+        stream.open_stream(track_id)
+        stream.close()
+        # Despues de close() el objeto ya no existe
+        with self.assertRaises(Ice.ObjectNotExistException):
+            stream.get_audio_chunk(1024)
+
+    def test_open_after_close_raises(self):
+        stream = self._auth()
+        stream.close()
+        # Despues de close() el objeto ya no existe
+        with self.assertRaises(Ice.ObjectNotExistException):
+            stream.open_stream("1s.mp3")
+
+    def test_authenticate_unknown_user(self):
+        with self.assertRaises(Spotifice.AuthError) as cm:
+            self.sut.authenticate(self.dummy_render, "Mal Usuario", "whatever")
+
+        self.assertEqual(cm.exception.reason, "Invalid user")
+        
+    def test_authenticate_wrong_password(self):
+        with self.assertRaises(Spotifice.AuthError) as cm:
+            self.sut.authenticate(self.dummy_render, self._test_username, "Mala Password")
+
+        self.assertEqual(cm.exception.reason, "Invalid password")
+
 class PlaylistManagerTests(IceTestCase):
     server_port = 10010  
 
