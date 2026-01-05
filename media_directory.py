@@ -58,6 +58,16 @@ class MediaDirectoryI(Spotifice.MediaDirectory):
             else:
                 logger.warning("server_down: proxy no contemplado (ni MediaServer ni MediaRender): %s",
                                proxy.ice_toString())
+    
+    # --- Directory ---
+
+    def get_media_servers(self, current=None):
+        with self._lock:
+            return list(self._servers.values())
+
+    def get_media_renders(self, current=None):
+        with self._lock:
+            return list(self._renders.values())
 
 def main(ic):
     print("Ver estructura main")
