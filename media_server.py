@@ -6,7 +6,8 @@ import secrets
 import json
 import logging
 import sys
-from datetime import datetime, time
+from datetime import datetime
+import time
 from pathlib import Path
 import uuid
 

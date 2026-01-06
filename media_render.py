@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 
+import time
 import threading
 import logging
 import sys
 from contextlib import contextmanager
+import uuid
 
 import Ice
 
 from gst_player import GstPlayer
 
-Ice.loadSlice('-I{} spotifice_v2.ice'.format(Ice.getSliceDir()))
+Ice.loadSlice('-I{} spotifice_v3.ice'.format(Ice.getSliceDir()))
 import Spotifice  # type: ignore # noqa: E402
+
+import IceStorm  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MediaRender")
@@ -561,15 +565,116 @@ class MediaRenderI(Spotifice.MediaRender):
             self.current_track.title if self.current_track else "<none>",
         )
 
+
+def _get_prop(ic: Ice.Communicator, name: str, default: str) -> str:
+    value = ic.getProperties().getProperty(name)
+    return value if value else default
+
+def _get_mandatory_prop(ic: Ice.Communicator, name: str) -> str:
+    value = ic.getProperties().getProperty(name)
+    if not value:
+        raise RuntimeError(f"Missing mandatory property: {name}")
+    return value
+
+def _get_int_prop(ic: Ice.Communicator, name: str, default: int) -> int:
+    value = ic.getProperties().getProperty(name)
+    if not value:
+        return default
+    try:
+        return int(value)
+    except Exception:
+        return default
+
 def main(ic, player):
+
+    identity_str = _get_prop(ic, "MediaRender.Identity", str(uuid.uuid4()))
+    discovery_topic_name = _get_prop(ic, "Discovery.TopicName", "DiscoveryTopic")
+    announce_interval = _get_int_prop(ic, "Discovery.AnnounceIntervalSecs", 15)
+    
     servant = MediaRenderI(player)
 
     adapter = ic.createObjectAdapter("MediaRenderAdapter")
-    proxy = adapter.add(servant, ic.stringToIdentity("mediaRender1"))
-    logger.info(f"MediaRender: {proxy}")
+
+    render_proxy = adapter.add(
+        servant,
+        ic.stringToIdentity(identity_str)
+    )
+
+    typed_render_proxy = Spotifice.MediaRenderPrx.uncheckedCast(render_proxy)
 
     adapter.activate()
-    ic.waitForShutdown()
+
+    logger.info("MediaRender ready: %s", typed_render_proxy.ice_toString())
+
+
+    # ---- TopicManager ----
+
+    topic_manager_proxy_str = _get_mandatory_prop(ic, "IceStorm.TopicManager.Proxy")
+    
+    topic_manager_base = ic.stringToProxy(topic_manager_proxy_str)
+    topic_manager = IceStorm.TopicManagerPrx.checkedCast(topic_manager_base)
+
+    if topic_manager is None:
+        raise RuntimeError("Invalid IceStorm.TopicManager.Proxy (not a TopicManagerPrx)")
+
+    # ---- Discovery topic (publisher) ----
+
+    try:
+        discovery_topic = topic_manager.retrieve(discovery_topic_name)
+        logger.info("Using existing discovery topic '%s'", discovery_topic_name)
+
+    except IceStorm.NoSuchTopic:
+        discovery_topic = topic_manager.create(discovery_topic_name)
+        logger.info("Created discovery topic '%s'", discovery_topic_name)
+    
+    announce_publisher = Spotifice.AnnounceListenerPrx.uncheckedCast(
+        discovery_topic.getPublisher()
+    )
+
+    try:
+        # Anuncio inicial para obtener los que estan levantados
+        try:
+            announce_publisher.server_up(typed_render_proxy)
+            logger.info("Announced server_up (MediaRender) to '%s'", discovery_topic_name)
+
+        except Ice.Exception as e:
+            logger.warning("Initial announce server_up failed: %s", e)
+
+        while True:
+            # Esperar el intervalo indicado entre anuncios (y permite terminar la
+            # comunicacion si shutdown) Habra al menos 1 segundo entre anuncios.
+
+            for _ in range(max(1, announce_interval)):
+                if ic.isShutdown():
+                    raise KeyboardInterrupt()
+                time.sleep(1)
+
+            # Anunciamiento periodico
+            try:
+                announce_publisher.server_up(typed_render_proxy)
+                
+            except Ice.Exception as e:
+                logger.warning("Periodic announce server_up failed: %s", e)
+
+    except KeyboardInterrupt:
+        logger.info("Server interrupted by user.")
+
+    finally:
+        # Anuncio final para informar los que ya no estan levantados
+        try:
+            announce_publisher.server_down(typed_render_proxy)
+            logger.info("Announced server_down: %s", typed_render_proxy.ice_toString())
+
+        except Ice.Exception as e:
+            logger.warning("Announce server_down failed: %s", e)
+
+        try:
+            ic.shutdown()
+
+        except Exception:
+            pass
+
+        logger.info("Shutdown")
 
     logger.info("Shutdown")
 
