@@ -676,9 +676,6 @@ def main(ic, player):
 
         logger.info("Shutdown")
 
-    logger.info("Shutdown")
-
-
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit("Usage: media_render.py <config-file>")

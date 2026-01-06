@@ -45,18 +45,16 @@ class MediaDirectoryI(Spotifice.MediaDirectory):
                                proxy.ice_toString())
 
     def server_down(self, proxy, current=None) -> None:
-        server = Spotifice.MediaServerPrx.checkedCast(proxy)
-        render = Spotifice.MediaRenderPrx.checkedCast(proxy)
-
         with self._lock:
 
-            if server is not None:
-                self._servers.pop(self._proxy_id(server), None)
-                logger.info("server_down: MediaServer %s", server.ice_toString())
+            removed_server = self._servers.pop(self._proxy_id(proxy), None)
+            removed_render = self._renders.pop(self._proxy_id(proxy), None)
+
+            if removed_server is not None:
+                logger.info("server_down: MediaServer %s", proxy.ice_toString())
             
-            elif render is not None:
-                self._renders.pop(self._proxy_id(render), None)
-                logger.info("server_down: MediaRender %s", render.ice_toString())
+            elif removed_render is not None:
+                logger.info("server_down: MediaRender %s", proxy.ice_toString())
             
             else:
                 logger.warning("server_down: proxy no contemplado (ni MediaServer ni MediaRender): %s",
