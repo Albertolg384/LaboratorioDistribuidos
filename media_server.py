@@ -7,12 +7,17 @@ import json
 import logging
 import sys
 from datetime import datetime
+import time
 from pathlib import Path
+import uuid
 
 import Ice
 
-Ice.loadSlice('-I{} spotifice_v2.ice'.format(Ice.getSliceDir()))
+Ice.loadSlice('-I{} spotifice_v3.ice'.format(Ice.getSliceDir()))
 import Spotifice  # type: ignore # noqa: E402
+
+import IceStorm  # type: ignore # noqa: E402
+
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MediaServer")
@@ -350,7 +355,60 @@ class MediaServerI(Spotifice.MediaServer):
 
         logger.info("Authenticated user '%s'. Session: %s", username, typed_session_proxy)
         return typed_session_proxy
+    
+    # ---- MediaFinder ----
+    def find_track(self, track_id, listener, current=None):
+        """
+        Si tengo la pista, aviso al listener.
+        """
+        if listener is None:
+            return
 
+        if track_id in self.tracks:
+            
+            try:
+                track = self.tracks[track_id]
+                listener.track_found(track, self._self_prx)
+                logger.info("Finder: track_found('%s')", track_id)
+
+            except Ice.Exception as e:
+                logger.warning("Finder failed calling listener.track_found: %s", e)
+
+    def find_playlist(self, playlist_id, listener, current=None):
+        """
+        Si tengo la playlist, aviso al listener.
+        """
+        if listener is None:
+            return
+
+        if playlist_id in self.playlists:
+
+            try:
+                playlist = self.playlists[playlist_id]
+                listener.playlist_found(playlist, self._self_prx)
+                logger.info("Finder: playlist_found('%s')", playlist_id)
+
+            except Ice.Exception as e:
+                logger.warning("Finder failed calling listener.playlist_found: %s", e)
+    
+    # Se actualiza desde main para que MediaFinder pueda enviar track_found o
+    # playlist_found con ese proxy
+    def _set_self_proxy(self, proxy: Spotifice.MediaServerPrx) -> None:
+        self._self_prx = proxy
+    
+def _get_prop(ic: Ice.Communicator, name: str, default: str) -> str:
+    value = ic.getProperties().getProperty(name)
+    return value if value else default
+
+def _get_int_prop(ic: Ice.Communicator, name: str, default: int) -> int:
+    value = ic.getProperties().getProperty(name)
+    if not value:
+        return default
+    try:
+        return int(value)
+    except Exception:
+        return default
+    
 def main(ic):
     properties = ic.getProperties()
 
@@ -369,6 +427,11 @@ def main(ic):
         'users.json'
     )
 
+    identity_str = _get_prop(ic, "MediaServer.Identity", str(uuid.uuid4()))
+    discovery_topic_name = _get_prop(ic, "Discovery.TopicName", "DiscoveryTopic")
+    finder_topic_name = _get_prop(ic, "Finder.TopicName", "FinderTopic")
+    announce_interval = _get_int_prop(ic, "Discovery.AnnounceIntervalSecs", 15)
+
     adapter = ic.createObjectAdapter("MediaServerAdapter")
 
     servant = MediaServerI(
@@ -377,17 +440,129 @@ def main(ic):
         Path(users_file)
     )
 
-    proxy = adapter.add(
+    server_proxy = adapter.add(
         servant,
-        ic.stringToIdentity("mediaServer1")
+        Ice.stringToIdentity(identity_str)
     )
+    
+    typed_server_proxy = Spotifice.MediaServerPrx.uncheckedCast(server_proxy)
 
-    logger.info(f"MediaServer: {proxy}")
+    servant._set_self_proxy(typed_server_proxy)
 
     adapter.activate()
-    ic.waitForShutdown()
 
-    logger.info("Shutdown")
+    logger.info("MediaServer ready: %s", typed_server_proxy.ice_toString())
+
+    # ---- TopicManager ----
+
+    topic_manager_proxy_str = ic.getProperties().getProperty("IceStorm.TopicManager.Proxy")
+
+    # Hago esto para que aunque se pasen los test, evitar warning en los test porque no haya
+    # en ese momento/tiempo de ejecucion un IceStorm.TopicManager.Proxy
+    if not topic_manager_proxy_str:
+        logger.info(
+            "IceStorm.TopicManager.Proxy not set -> running without Discovery/Finder (test mode)"
+            )
+        ic.waitForShutdown()
+        logger.info("Shutdown")
+        return
+
+    topic_manager_base = ic.stringToProxy(topic_manager_proxy_str)
+    topic_manager = IceStorm.TopicManagerPrx.checkedCast(topic_manager_base)
+
+    if topic_manager is None:
+        raise RuntimeError("Invalid IceStorm.TopicManager.Proxy (not a TopicManagerPrx)")
+
+    # ---- Discovery topic (publisher) ----
+
+    try:
+        discovery_topic = topic_manager.retrieve(discovery_topic_name)
+        logger.info("Using existing discovery topic '%s'", discovery_topic_name)
+
+    except IceStorm.NoSuchTopic:
+        discovery_topic = topic_manager.create(discovery_topic_name)
+        logger.info("Created discovery topic '%s'", discovery_topic_name)
+    
+    announce_publisher = Spotifice.AnnounceListenerPrx.uncheckedCast(
+        discovery_topic.getPublisher()
+    )
+
+    # ---- Finder topic (subscriber) ----
+
+    try:
+        finder_topic = topic_manager.retrieve(finder_topic_name)
+        logger.info("Using existing finder topic '%s'", finder_topic_name)
+        
+    except IceStorm.NoSuchTopic:
+        finder_topic = topic_manager.create(finder_topic_name)
+        logger.info("Created finder topic '%s'", finder_topic_name)
+
+    finder_subscriber = Spotifice.MediaFinderPrx.uncheckedCast(
+        typed_server_proxy
+    )
+
+    qos = {} # No uso QoS especial, esto lo hago para en subscribeAndGetPublisher usar
+    # los valores por defecto al suscribirme (como quiero recibir los eventos de ese topic)
+
+    try:
+        finder_topic.subscribeAndGetPublisher(qos, finder_subscriber)
+        logger.info("Subscribed to the finder topic: '%s'", finder_topic_name)
+
+    except IceStorm.AlreadySubscribed:
+        logger.warning("Already subscribed to the finder topic: '%s'", finder_topic_name)
+
+    try:
+        # Anuncio inicial para obtener los que estan levantados
+        try:
+            announce_publisher.server_up(typed_server_proxy)
+            logger.info("Announced server_up: %s", typed_server_proxy.ice_toString())
+
+        except Ice.Exception as e:
+            logger.warning("Initial announce server_up failed: %s", e)
+
+        while True:
+            # Eperar el intervalo indicado entre anuncios (y permite terminar la
+            # comunicacion si shutdown) Habra al menos 1 segundo entre anuncios.
+
+            for _ in range(max(1, announce_interval)):
+                if ic.isShutdown():
+                    raise KeyboardInterrupt()
+                time.sleep(1)
+
+            # Anunciamiento periodico
+            try:
+                announce_publisher.server_up(typed_server_proxy)
+                
+            except Ice.Exception as e:
+                logger.warning("Periodic announce server_up failed: %s", e)
+
+    except KeyboardInterrupt:
+        logger.info("Server interrupted by user.")
+
+    finally:
+        # Anuncio final para informar los que ya no estan levantados
+        try:
+            announce_publisher.server_down(typed_server_proxy)
+            logger.info("Announced server_down: %s", typed_server_proxy.ice_toString())
+
+        except Ice.Exception as e:
+            logger.warning("Announce server_down failed: %s", e)
+
+ 
+        try:
+            finder_topic.unsubscribe(finder_subscriber)
+            logger.info("Unsubscribed from finder topic: '%s'", finder_topic_name)
+
+        except Exception:
+            logger.exception("Failed to unsubscribe from finder topic")
+
+        try:
+            ic.shutdown()
+
+        except Exception:
+            pass
+
+        logger.info("Shutdown")
 
 
 if __name__ == "__main__":

@@ -4,3 +4,8 @@
 *.zip
 *.html
 __pycache__
+
+# IceStorm LMDB database
+ice_bbdd/
+*.mdb
+*.lock
