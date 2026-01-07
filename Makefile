@@ -1,6 +1,7 @@
 
 media: portal2-ost.zip
 	mkdir -p media
+	mkdir -p ice_bbdd
 	unzip -o $< -d media
 
 portal2-ost.zip:
