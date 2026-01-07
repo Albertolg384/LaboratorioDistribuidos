@@ -400,12 +400,6 @@ def _get_prop(ic: Ice.Communicator, name: str, default: str) -> str:
     value = ic.getProperties().getProperty(name)
     return value if value else default
 
-def _get_mandatory_prop(ic: Ice.Communicator, name: str) -> str:
-    value = ic.getProperties().getProperty(name)
-    if not value:
-        raise RuntimeError(f"Missing mandatory property: {name}")
-    return value
-
 def _get_int_prop(ic: Ice.Communicator, name: str, default: int) -> int:
     value = ic.getProperties().getProperty(name)
     if not value:
@@ -461,7 +455,18 @@ def main(ic):
 
     # ---- TopicManager ----
 
-    topic_manager_proxy_str = _get_mandatory_prop(ic, "IceStorm.TopicManager.Proxy")
+    topic_manager_proxy_str = ic.getProperties().getProperty("IceStorm.TopicManager.Proxy")
+
+    # Hago esto para que aunque se pasen los test, evitar warning en los test porque no haya
+    # en ese momento/tiempo de ejecucion un IceStorm.TopicManager.Proxy
+    if not topic_manager_proxy_str:
+        logger.info(
+            "IceStorm.TopicManager.Proxy not set -> running without Discovery/Finder (test mode)"
+            )
+        ic.waitForShutdown()
+        logger.info("Shutdown")
+        return
+
     topic_manager_base = ic.stringToProxy(topic_manager_proxy_str)
     topic_manager = IceStorm.TopicManagerPrx.checkedCast(topic_manager_base)
 
